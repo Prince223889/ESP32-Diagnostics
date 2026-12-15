@@ -39,7 +39,7 @@ const int   PWM_BITS   = 8;      // 0..255
 const int   PWM_MAX    = 100;    // LIMITE pour les tests (sur 255) ~40 %
 const float IMP_TOUR   = 423.0;  // impulsions par tour de roue (5:1 + 3:1), a confirmer
 const float ROUE_MM    = 90.0;
-const uint8_t MPU_ADDR = 0x68;
+uint8_t MPU_ADDR = 0x68;
 
 // ---------------- encodeurs (quadrature) ----------------
 volatile long compteG = 0, compteD = 0;
@@ -88,9 +88,16 @@ bool mpuOK = false;
 void mpuEcrire(uint8_t reg, uint8_t val) {
   Wire.beginTransmission(MPU_ADDR); Wire.write(reg); Wire.write(val); Wire.endTransmission();
 }
+void scanI2C() {
+  Serial.print("Scan I2C : "); int n = 0;
+  for (uint8_t a = 1; a < 127; a++) { Wire.beginTransmission(a); if (Wire.endTransmission() == 0) { Serial.printf("0x%02X ", a); n++; } }
+  Serial.println(n ? "" : "AUCUN appareil -> verifie SDA=21, SCL=22, VCC=3V3, GND");
+}
 bool mpuInit() {
-  Wire.beginTransmission(MPU_ADDR);
-  if (Wire.endTransmission() != 0) return false;
+  const uint8_t adr[2] = {0x68, 0x69}; int i = 0;
+  for (; i < 2; i++) { Wire.beginTransmission(adr[i]); if (Wire.endTransmission() == 0) break; }
+  if (i == 2) return false;
+  MPU_ADDR = adr[i];
   mpuEcrire(0x6B, 0x00);  // reveil
   mpuEcrire(0x1A, 0x03);  // filtre passe-bas ~44 Hz
   mpuEcrire(0x1B, 0x08);  // gyro +-500 deg/s
@@ -133,9 +140,10 @@ void setup() {
   attachInterrupt(digitalPinToInterrupt(ENC_D_B), isrD, CHANGE);
 
   Wire.begin(PIN_SDA, PIN_SCL, 400000);
+  Serial.println();
+  scanI2C();
   mpuOK = mpuInit();
 
-  Serial.println();
   Serial.println("=== TEST ROBOT AUTO-EQUILIBRE ===");
   Serial.println(mpuOK ? "MPU-6050 : OK" : "MPU-6050 : PAS TROUVE (verifie SDA=21, SCL=22, 3V3, GND)");
   Serial.println("Lettres : e = encodeurs, i = MPU, g = moteur gauche, d = moteur droit, m = les 2, z = zero, s = STOP");

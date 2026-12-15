@@ -95,6 +95,8 @@ volatile int figureActive = -1;
 volatile int bipsADonner = 0;
 float biaisGx = 0, biaisGy = 0, biaisGz = 0;
 bool mpuOK = false;
+uint8_t MPU_ADR = 0x68;
+volatile int erreursMPU = 0;
 
 // ======================= ENCODEURS =======================
 void IRAM_ATTR isrG() {
@@ -135,16 +137,27 @@ void moteur(int cote, float v) {          // cote 0 = gauche, 1 = droit ; v = -2
 void moteursStop() { moteur(0, 0); moteur(1, 0); pwmG = pwmD = 0; }
 
 // ======================= MPU-6050 =======================
-void mpuEcrire(uint8_t reg, uint8_t val) { Wire.beginTransmission(0x68); Wire.write(reg); Wire.write(val); Wire.endTransmission(); }
+void mpuEcrire(uint8_t reg, uint8_t val) { Wire.beginTransmission(MPU_ADR); Wire.write(reg); Wire.write(val); Wire.endTransmission(); }
+void scanI2C() {
+  Serial.print("Scan I2C : ");
+  int n = 0;
+  for (uint8_t a = 1; a < 127; a++) { Wire.beginTransmission(a); if (Wire.endTransmission() == 0) { Serial.printf("0x%02X ", a); n++; } }
+  Serial.println(n ? "" : "AUCUN appareil trouve -> verifie SDA=21, SCL=22, VCC=3V3, GND");
+}
 bool mpuInit() {
-  Wire.beginTransmission(0x68); if (Wire.endTransmission() != 0) return false;
+  const uint8_t adr[2] = {0x68, 0x69};
+  int i = 0;
+  for (; i < 2; i++) { Wire.beginTransmission(adr[i]); if (Wire.endTransmission() == 0) break; }
+  if (i == 2) return false;
+  MPU_ADR = adr[i];
+  Serial.printf("MPU trouve a l'adresse 0x%02X\n", MPU_ADR);
   mpuEcrire(0x6B, 0x01); mpuEcrire(0x1A, 0x03); mpuEcrire(0x1B, 0x08); mpuEcrire(0x1C, 0x08);
   return true;
 }
 bool mpuLire(float* a, float* g) {
-  Wire.beginTransmission(0x68); Wire.write(0x3B);
+  Wire.beginTransmission(MPU_ADR); Wire.write(0x3B);
   if (Wire.endTransmission(false) != 0) return false;
-  if (Wire.requestFrom(0x68, 14) != 14) return false;
+  if (Wire.requestFrom((int)MPU_ADR, 14) != 14) return false;
   int16_t r[7]; for (int i = 0; i < 7; i++) { int h = Wire.read(); int l = Wire.read(); r[i] = (int16_t)((h << 8) | l); }
   for (int i = 0; i < 3; i++) a[i] = r[i] / 8192.0f;
   for (int i = 0; i < 3; i++) g[i] = r[i + 4] / 65.5f;
@@ -188,7 +201,9 @@ void tacheControle(void*) {
     const Mode& M = MODES[modeActif];
 
     // ---- capteurs ----
-    if (mpuOK && mpuLire(a, g)) {
+    bool lu = mpuOK && mpuLire(a, g);
+    erreursMPU = lu ? 0 : min(erreursMPU + 1, 1000);
+    if (lu) {
       float accAngle = atan2f(-a[0], a[2]) * 57.29578f * SENS_ANGLE;
       float gp = (g[1] - biaisGy) * SENS_ANGLE;
       gyroP = gp;
@@ -212,11 +227,12 @@ void tacheControle(void*) {
     if (demandeZero) { demandeZero = false; if (etat != ARME) { R.zero = angle; } }
 
     // ---- machine d'etat : armement / chute ----
+    if (etat == ARME && erreursMPU > 10) { etat = DESARME; verrou = true; moteursStop(); bipsADonner = 5; }   // capteur perdu
     if (etat == ARME && fabsf(err) > ANGLE_COUPURE) { etat = TOMBE; moteursStop(); figureActive = -1; fIdx = -1; bipsADonner = 2; }
     if (etat != ARME) {
       moteursStop();
       if (fabsf(err) > 30) verrou = false;   // robot couche puis releve : on peut re-armer
-      if (!verrou && fabsf(err) < ANGLE_ARMEMENT && fabsf(gyroP) < 20) tStable += DT; else tStable = 0;
+      if (mpuOK && erreursMPU == 0 && !verrou && fabsf(err) < ANGLE_ARMEMENT && fabsf(gyroP) < 20) tStable += DT; else tStable = 0;
       etat = (tStable > 0) ? ARMEMENT : (etat == TOMBE ? TOMBE : DESARME);
       if (tStable > 0.8f) {   // robot tenu droit 0,8 s -> on arme
         etat = ARME; tStable = 0; integ = 0; position = 0; xCible = 0; cap = 0; capCible = 0;
@@ -419,8 +435,9 @@ void setup() {
   attachInterrupt(digitalPinToInterrupt(ENC_D_B), isrD, CHANGE);
 
   Wire.begin(PIN_SDA, PIN_SCL, 400000);
+  scanI2C();
   mpuOK = mpuInit();
-  if (!mpuOK) { Serial.println("MPU-6050 PAS TROUVE : verifie SDA 21, SCL 22, 3V3, GND"); bip(5, 150); }
+  if (!mpuOK) { Serial.println("MPU-6050 PAS TROUVE : verifie SDA 21, SCL 22, 3V3, GND. Le robot NE S'ARMERA PAS."); bip(5, 150); }
   else {
     Serial.println("MPU OK. Calibrage du gyroscope : ne bouge pas le robot...");
     calibrerGyro();
@@ -428,7 +445,9 @@ void setup() {
     bip(1, 120);
   }
 
-  WiFi.mode(WIFI_AP); WiFi.softAP(WIFI_NOM, WIFI_MDP);
+  WiFi.mode(WIFI_AP);
+  bool apOK = WiFi.softAP(WIFI_NOM, WIFI_MDP, 6);   // canal 6
+  Serial.println(apOK ? "Point d'acces Wi-Fi demarre." : "ERREUR : le point d'acces Wi-Fi n'a pas demarre !");
   routesWeb(); serveur.begin();
   Serial.print("Wi-Fi : "); Serial.print(WIFI_NOM); Serial.print("  ->  http://"); Serial.println(WiFi.softAPIP());
 
@@ -441,6 +460,10 @@ void loop() {
   static uint32_t t = 0;
   if (millis() - t > 500) {   // infos dans le moniteur serie
     t = millis();
+    static uint32_t tw = 0;
+    if (millis() - tw > 5000) { tw = millis();
+      Serial.printf("[Wi-Fi] %s  mot de passe %s  ->  http://%s   (telephones connectes : %d)   MPU : %s\n",
+                    WIFI_NOM, WIFI_MDP, WiFi.softAPIP().toString().c_str(), WiFi.softAPgetStationNum(), mpuOK ? "OK" : "PAS TROUVE"); }
     Serial.printf("etat %d  angle %6.2f  vitesse %5.2f  pos %5.2f  cap %6.1f  PWM G %4.0f D %4.0f\n",
                   (int)etat, (float)(angle - R.zero), (float)vitesse, (float)position, (float)cap, (float)pwmG, (float)pwmD);
   }
