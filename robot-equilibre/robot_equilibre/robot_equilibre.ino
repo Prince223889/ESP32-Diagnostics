@@ -46,7 +46,7 @@ const float VOIE_M     = 0.30;           // distance entre les 2 roues (m) envir
 const float DT         = 0.005f;         // boucle a 200 Hz
 const int   PWM_FREQ   = 20000, PWM_BITS = 8;
 const float ANGLE_COUPURE = 40.0f;       // degres
-const float ANGLE_ARMEMENT = 4.0f;       // degres : le robot s'arme quand il est presque droit
+const float ANGLE_ARMEMENT = 10.0f;      // degres : apres ARMER, le robot s'arme s'il est a moins de 10 deg du zero
 
 const char* WIFI_NOM = "Robot-Equilibre";
 const char* WIFI_MDP = "12345678";
@@ -89,7 +89,10 @@ volatile float pwmG = 0, pwmD = 0;
 volatile float joyV = 0, joyR = 0;       // consignes joystick (-1..1)
 volatile uint32_t dernierJoy = 0;
 volatile bool demandeStop = false, demandeZero = false;
-volatile bool verrou = false;            // apres STOP : il faut appuyer sur ARMER (ou coucher le robot)
+volatile bool verrou = false;            // apres STOP
+volatile bool demandeArmer = false;
+volatile float armRestant = 0;           // secondes restantes pour s'armer apres ARMER
+volatile int conduite = 0;               // 0 = EQUILIBRE, 1 = ROUES (sur support)
 volatile int figureDemandee = -1;
 volatile int figureActive = -1;
 volatile int bipsADonner = 0;
@@ -188,6 +191,10 @@ const Figure FIGURES[] = {
 const int NB_FIG = 5;
 
 // ======================= BOUCLE DE CONTROLE (tache a 200 Hz) =======================
+// conduite 0 = EQUILIBRE (robot au sol) ; conduite 1 = ROUES (robot sur support : le joystick pilote les roues directement)
+const float FF_PWM = 220.0f;   // PWM par m/s (pleine puissance en 2S ~ 1,15 m/s)
+const float KP_ROUE = 120.0f;  // correction de vitesse de roue en mode ROUES
+
 void tacheControle(void*) {
   TickType_t prochain = xTaskGetTickCount();
   float a[3], g[3];
@@ -195,15 +202,14 @@ void tacheControle(void*) {
   float vG = 0, vD = 0;
   float integ = 0, xCible = 0, capCible = 0;
   float v1 = 0, vRef = 0, r1 = 0, rRef = 0;   // filtres de douceur
-  float tStable = 0;
-  // figure en cours
-  int fIdx = -1, fEtape = 0; float fDepart = 0, fTemps = 0; bool fInit = false;
+  float tStable = 0, satT = 0;
+  int fIdx = -1, fEtape = 0; float fDepart = 0, fTemps = 0; bool fInit = false;   // figure en cours
 
   for (;;) {
     vTaskDelayUntil(&prochain, pdMS_TO_TICKS(5));
     const Mode& M = MODES[modeActif];
 
-    // ---- capteurs ----
+    // ---------- capteurs ----------
     bool lu = mpuOK && mpuLire(a, g);
     erreursMPU = lu ? 0 : min(erreursMPU + 1, 1000);
     if (lu) {
@@ -224,85 +230,120 @@ void tacheControle(void*) {
     position += vitesse * DT;
     cap += gyroL * DT;
     float err = angle - R.zero;
+    bool direct = (conduite == 1);
 
-    // ---- demandes de la page ----
-    if (demandeStop) { demandeStop = false; figureActive = -1; fIdx = -1; joyV = joyR = 0;
-                       etat = DESARME; verrou = true; moteursStop(); }
-    if (demandeZero) { demandeZero = false; if (etat != ARME) { R.zero = angle; } }
-
-    // ---- machine d'etat : armement / chute ----
-    if (etat == ARME && erreursMPU > 10) { etat = DESARME; verrou = true; moteursStop(); bipsADonner = 5; }   // capteur perdu
-    if (etat == ARME && fabsf(err) > ANGLE_COUPURE) { etat = TOMBE; moteursStop(); figureActive = -1; fIdx = -1; bipsADonner = 2; }
-    if (etat != ARME) {
-      if (testCote >= 0 && millis() - dernierTest < 300) {          // test moteur demande par la page
-        moteur(testCote, (float)testPwm); moteur(1 - testCote, 0);
-        if (testCote == 0) pwmG = testPwm; else pwmD = testPwm;
-      } else { testCote = -1; moteursStop(); }
-      if (fabsf(err) > 30) verrou = false;   // robot couche puis releve : on peut re-armer
-      if (mpuOK && erreursMPU == 0 && !verrou && fabsf(err) < ANGLE_ARMEMENT && fabsf(gyroP) < 20) tStable += DT; else tStable = 0;
-      etat = (tStable > 0) ? ARMEMENT : (etat == TOMBE ? TOMBE : DESARME);
-      if (tStable > 0.8f) {   // robot tenu droit 0,8 s -> on arme
-        etat = ARME; tStable = 0; integ = 0; position = 0; xCible = 0; cap = 0; capCible = 0;
-        v1 = vRef = r1 = rRef = 0; vG = vD = 0; bipsADonner = 3;
-      }
-      continue;
+    // ---------- demandes de la page ----------
+    if (demandeStop) {
+      demandeStop = false; figureActive = -1; fIdx = -1; figureDemandee = -1; joyV = joyR = 0;
+      etat = DESARME; verrou = true; armRestant = 0; moteursStop();
     }
+    if (demandeZero) { demandeZero = false; if (etat != ARME) R.zero = angle; }
+    if (demandeArmer) { demandeArmer = false; verrou = false; if (!direct && etat != ARME) { armRestant = 5.0f; tStable = 0; } }
+    if (direct && etat != DESARME) { etat = DESARME; armRestant = 0; moteursStop(); }   // mode ROUES : jamais arme
 
-    // ---- consignes : joystick ou figure ----
+    // ---------- securites (robot arme) ----------
+    if (etat == ARME && erreursMPU > 10) { etat = DESARME; verrou = true; moteursStop(); bipsADonner = 5; fIdx = -1; figureActive = -1; }
+    if (etat == ARME && fabsf(err) > ANGLE_COUPURE) { etat = TOMBE; moteursStop(); fIdx = -1; figureActive = -1; bipsADonner = 2; }
+
+    bool actif = (etat == ARME) || direct;
+
+    // ---------- consignes : figure ou joystick ----------
     float vVoulu = 0, rVoulu = 0;
-    if (figureDemandee >= 0) { fIdx = figureDemandee; figureDemandee = -1; fEtape = 0; fInit = false; figureActive = fIdx; }
-    if (fIdx >= 0) {
-      const Figure& F = FIGURES[fIdx];
-      if (fEtape >= F.n) { fIdx = -1; figureActive = -1; }
-      else {
-        const Etape& E = F.e[fEtape];
-        if (!fInit) { fInit = true; fDepart = (E.type == 'A') ? position : (E.type == 'T' ? capCible : 0); fTemps = 0; }
-        fTemps += DT;
-        float vFig = min(M.vmax, 0.35f), rFig = min(M.rmax, 120.0f);
-        bool fini = false;
-        if (E.type == 'A') {
-          float fait = (position - fDepart) * (E.valeur >= 0 ? 1 : -1);
-          float reste = fabsf(E.valeur) - fait;
-          vVoulu = (E.valeur >= 0 ? 1 : -1) * constrain(reste * 1.2f, 0.0f, vFig);
-          fini = reste < 0.02f && fabsf(vitesse) < 0.05f;
-        } else if (E.type == 'T') {
-          float fait = (capCible - fDepart) * (E.valeur >= 0 ? 1 : -1);
-          float reste = fabsf(E.valeur) - fait;
-          rVoulu = (E.valeur >= 0 ? 1 : -1) * constrain(reste * 2.0f, 0.0f, rFig);
-          fini = reste < 1.0f && fabsf(gyroL) < 15;
-        } else { fini = fTemps >= E.valeur; }
-        if (fini || fTemps > 15) { fEtape++; fInit = false; }
+    if (!actif) { fIdx = -1; figureActive = -1; figureDemandee = -1; }
+    else {
+      if (figureDemandee >= 0) { fIdx = figureDemandee; figureDemandee = -1; fEtape = 0; fInit = false; figureActive = fIdx; }
+      if (fIdx >= 0) {
+        const Figure& F = FIGURES[fIdx];
+        if (fEtape >= F.n) { fIdx = -1; figureActive = -1; }
+        else {
+          const Etape& E = F.e[fEtape];
+          if (!fInit) { fInit = true; fDepart = (E.type == 'A') ? position : (E.type == 'T' ? capCible : 0); fTemps = 0; }
+          fTemps += DT;
+          float vFig = min(M.vmax, 0.35f), rFig = min(M.rmax, 120.0f);
+          bool fini = false;
+          if (E.type == 'A') {
+            float fait = (position - fDepart) * (E.valeur >= 0 ? 1 : -1);
+            float reste = fabsf(E.valeur) - fait;
+            vVoulu = (E.valeur >= 0 ? 1 : -1) * constrain(reste * 1.2f, 0.0f, vFig);
+            fini = reste < 0.02f && fabsf(vitesse) < 0.05f;
+          } else if (E.type == 'T') {
+            float fait = (capCible - fDepart) * (E.valeur >= 0 ? 1 : -1);
+            float reste = fabsf(E.valeur) - fait;
+            rVoulu = (E.valeur >= 0 ? 1 : -1) * constrain(reste * 2.0f, 0.0f, rFig);
+            fini = reste < 1.0f;
+          } else { fini = fTemps >= E.valeur; }
+          if (fini || fTemps > 15) { fEtape++; fInit = false; }
+        }
       }
-    } else {
-      if (millis() - dernierJoy > 600) { joyV = 0; joyR = 0; }   // la page ne repond plus -> on s'arrete
-      vVoulu = joyV * M.vmax;
-      rVoulu = joyR * M.rmax;
+      if (fIdx < 0) {
+        if (millis() - dernierJoy > 600) { joyV = 0; joyR = 0; }   // la page ne repond plus -> on s'arrete
+        vVoulu = joyV * M.vmax;
+        rVoulu = joyR * M.rmax;
+      }
     }
 
-    // ---- douceur : filtre du 2e ordre (pas d'a-coups) ----
+    // ---------- douceur : filtre du 2e ordre (pas d'a-coups) ----------
     float k = DT / M.tau;
     v1 += (vVoulu - v1) * k; vRef += (v1 - vRef) * k;
     r1 += (rVoulu - r1) * k; rRef += (r1 - rRef) * k;
     xCible += vRef * DT;
     capCible += rRef * DT;
 
-    // ---- boucles vitesse + position -> angle cible ----
+    // ---------- robot DESARME (mode EQUILIBRE) : test moteurs + armement ----------
+    if (!actif) {
+      if (testCote >= 0 && millis() - dernierTest < 300) {
+        moteur(testCote, (float)testPwm); moteur(1 - testCote, 0);
+        if (testCote == 0) { pwmG = testPwm; pwmD = 0; } else { pwmD = testPwm; pwmG = 0; }
+      } else { testCote = -1; moteursStop(); }
+      if (armRestant > 0) {                       // ARMER appuye : on attend que le robot soit droit (5 s max)
+        armRestant -= DT; etat = ARMEMENT;
+        if (mpuOK && erreursMPU == 0 && fabsf(err) < ANGLE_ARMEMENT && fabsf(gyroP) < 30) tStable += DT; else tStable = 0;
+        if (tStable > 0.3f) {
+          etat = ARME; armRestant = 0; tStable = 0; integ = 0; satT = 0; position = 0; xCible = 0; cap = 0; capCible = 0;
+          v1 = vRef = r1 = rRef = 0; bipsADonner = 3;
+        } else if (armRestant <= 0) { armRestant = 0; etat = DESARME; }
+      } else if (etat == ARMEMENT) etat = DESARME;
+      continue;
+    }
+
+    // ---------- mode ROUES : le joystick et les figures pilotent les roues directement ----------
+    if (direct) {
+      if (testCote >= 0 && millis() - dernierTest < 300) {
+        moteur(testCote, (float)testPwm); moteur(1 - testCote, 0);
+        if (testCote == 0) { pwmG = testPwm; pwmD = 0; } else { pwmD = testPwm; pwmG = 0; }
+        continue;
+      }
+      testCote = -1;
+      float dv = rRef * 0.0174533f * VOIE_M * 0.5f;     // tourner a gauche : roue droite plus vite
+      float tG = vRef - dv, tD = vRef + dv;
+      float pG = FF_PWM * tG + KP_ROUE * (tG - vG);
+      float pD = FF_PWM * tD + KP_ROUE * (tD - vD);
+      if (fabsf(tG) > 0.005f) pG += (tG > 0 ? R.mort : -R.mort); else pG = 0;
+      if (fabsf(tD) > 0.005f) pD += (tD > 0 ? R.mort : -R.mort); else pD = 0;
+      pG = constrain(pG, -M.pwmMax, M.pwmMax); pD = constrain(pD, -M.pwmMax, M.pwmMax);
+      moteur(0, pG); moteur(1, pD); pwmG = pG; pwmD = pD;
+      continue;
+    }
+
+    // ---------- mode EQUILIBRE (robot arme) ----------
     float angleCible = -(R.kv * (vitesse - vRef) + R.kx * (position - xCible));
     angleCible = constrain(angleCible, -M.inclMax, M.inclMax);
-
-    // ---- boucle d'angle ----
     float e = err - angleCible;
     integ = constrain(integ + e * DT, -2.0f, 2.0f);
     float u = R.kp * e + R.kd * gyroP + R.ki * integ;
-
-    // ---- boucle de cap (rotation) ----
     float uT = R.kc * (capCible - cap) + R.kcd * (rRef - gyroL);
     uT = constrain(uT, -80.0f, 80.0f);
-
     float g2 = u - uT, d2 = u + uT;   // tourner a gauche : roue droite plus vite
     if (fabsf(g2) > 1) g2 += (g2 > 0 ? R.mort : -R.mort);
     if (fabsf(d2) > 1) d2 += (d2 > 0 ? R.mort : -R.mort);
     g2 = constrain(g2, -M.pwmMax, M.pwmMax); d2 = constrain(d2, -M.pwmMax, M.pwmMax);
+
+    // securite emballement (ex. roues en l'air) : pleine puissance > 1 s ou vitesse folle -> coupure
+    if (fabsf(u) >= M.pwmMax * 0.97f) satT += DT; else satT = 0;
+    if (satT > 1.0f || fabsf(vitesse) > M.vmax + 1.0f) {
+      etat = DESARME; verrou = true; moteursStop(); bipsADonner = 4; satT = 0; fIdx = -1; figureActive = -1;
+      continue;
+    }
     moteur(0, g2); moteur(1, d2);
     pwmG = g2; pwmD = d2;
   }
@@ -333,18 +374,21 @@ canvas{width:100%;height:70px;display:block}
 details{background:#1f242b;border-radius:12px;padding:8px}summary{font-weight:700;font-size:16px;padding:4px 0}
 label{display:block;margin:8px 0 0;font-size:14px}input[type=range]{width:100%;height:30px}
 .h{font-size:13px;color:#9aa3af;margin:4px 0}
+#msg{min-height:18px;color:#f2c218;font-weight:700;text-align:center;font-size:14px}
 </style></head><body><div class="wrap">
 <div id="jw">
 <span id="etat">Connexion...</span>
+<div class="g2" id="conds"><button data-c="0">Équilibre (au sol)</button><button data-c="1">Roues (sur support)</button></div>
 <div id="joy"><div id="bal"></div></div>
 <div class="g2"><button id="stop">STOP</button><button id="arm">ARMER</button></div>
+<div id="msg"></div>
 </div>
 <div style="display:flex;flex-direction:column;gap:8px">
 <div class="st"><div><b id="a">0</b><span>angle °</span></div><div><b id="v">0</b><span>vitesse m/s</span></div><div><b id="p">0</b><span>PWM G / D</span></div><div><b id="x">0</b><span>position m</span></div></div>
 <div class="card"><canvas id="c"></canvas></div>
 <div class="card"><div class="h">Mode</div><div class="g" id="modes"></div>
 <div class="h" style="margin-top:8px">Figures (robot armé)</div><div class="g" id="figs"></div></div>
-<details><summary>Test des moteurs (robot désarmé, roues en l'air)</summary>
+<details><summary>Test des moteurs (roues en l'air, robot désarmé)</summary>
 <div class="h">Maintiens un bouton appuyé : la roue tourne tant que tu appuies.</div>
 <div class="g2"><button data-t="0,1">Gauche ▲ avant</button><button data-t="1,1">Droite ▲ avant</button>
 <button data-t="0,-1">Gauche ▼ arrière</button><button data-t="1,-1">Droite ▼ arrière</button></div>
@@ -369,11 +413,14 @@ $("figs").innerHTML=FIGS.map((m,i)=>`<button data-f="${i}">${m}</button>`).join(
 $("sens").innerHTML=SENS.map(s=>`<button data-s="${s[0]}">${s[1]} <span id="s_${s[0]}"></span></button>`).join("");
 $("pid").innerHTML=P.map(p=>`<label>${p[1]} : <b id="o_${p[0]}"></b><input type="range" id="r_${p[0]}" min="${p[2]}" max="${p[3]}" step="${p[4]}"></label>`).join("");
 document.querySelectorAll("[data-m]").forEach(b=>b.onclick=()=>q("/m?n="+b.dataset.m));
-document.querySelectorAll("[data-f]").forEach(b=>b.onclick=()=>q("/f?n="+b.dataset.f));
+let T={e:0,d:0,o:1};
+const msg=t=>{$("msg").textContent=t;clearTimeout(msg.t);msg.t=setTimeout(()=>$("msg").textContent="",4000);};
+document.querySelectorAll("[data-f]").forEach(b=>b.onclick=()=>{if(T.d!==1&&T.e!==2){msg("Arme d'abord le robot (ou passe en mode Roues)");return;}q("/f?n="+b.dataset.f);});
+document.querySelectorAll("[data-c]").forEach(b=>b.onclick=()=>{q("/cond?n="+b.dataset.c);msg(b.dataset.c==="1"?"Mode Roues : le joystick fait tourner les roues":"Mode Équilibre : tiens le robot droit puis ARMER");});
 function showCfg(c){P.forEach(p=>{$("r_"+p[0]).value=c[p[0]];$("o_"+p[0]).textContent=c[p[0]];});SENS.forEach(s=>$("s_"+s[0]).textContent=c[s[0]]>0?"(+)":"(inversé)");}
 function cfg(){fetch("/cfg").then(r=>r.json()).then(showCfg).catch(()=>{});}
 document.querySelectorAll("[data-s]").forEach(b=>b.onclick=()=>fetch("/sens?n="+b.dataset.s).then(r=>r.json()).then(showCfg).catch(()=>{}));
-$("stop").onclick=()=>q("/s");$("arm").onclick=()=>q("/arm");$("save").onclick=()=>q("/save");$("zero").onclick=()=>q("/zero");$("reload").onclick=cfg;cfg();
+$("stop").onclick=()=>q("/s");$("arm").onclick=()=>{if(T.d===1){msg("En mode Roues, pas besoin d'armer");return;}q("/arm");msg("Tiens-le droit : il s'arme dès qu'il est droit (5 s)");};$("save").onclick=()=>q("/save");$("zero").onclick=()=>q("/zero");$("reload").onclick=cfg;cfg();
 P.forEach(p=>{const r=$("r_"+p[0]);r.addEventListener("input",()=>$("o_"+p[0]).textContent=r.value);r.addEventListener("change",()=>q(`/p?${p[0]}=${r.value}`));});
 $("tp").oninput=()=>$("tpv").textContent=$("tp").value;
 // joystick
@@ -391,16 +438,18 @@ document.querySelectorAll("[data-t]").forEach(b=>{const[c,s]=b.dataset.t.split("
 // boucle : une requete a la fois (joystick ou test) -> telemetrie en retour
 const C=$("c"),X=C.getContext("2d"),H=[];
 const ET=["Désarmé : tiens-le droit","Armement...","Armé","Tombé : relève-le"],COL=["#555","#c99d00","#2f9e5b","#d63a3a"];
-function maj(t){
+function maj(t){T=t;
  $("a").textContent=t.a.toFixed(1);$("v").textContent=t.v.toFixed(2);$("p").textContent=Math.round(t.pg)+" / "+Math.round(t.pd);$("x").textContent=t.x.toFixed(2);
  $("cg").textContent=t.cg;$("cd").textContent=t.cd;$("cap").textContent=Math.round(t.c);
  let txt=ET[t.e],col=COL[t.e];
- if(!t.o){txt="MPU absent : vérifie SDA 21 / SCL 22";col="#d63a3a";}
- else if(t.k&&t.e!==2){txt="Stoppé : appuie sur ARMER";col="#555";}
- else if(t.e===0)txt="Désarmé : tiens-le droit (angle "+t.a.toFixed(1)+"°)";
+ if(t.d===1){txt="Mode ROUES : le joystick pilote les roues";col="#1f5fbf";}
+ else if(!t.o){txt="MPU absent : vérifie SDA 21 / SCL 22";col="#d63a3a";}
+ else if(t.e===1){txt="Armement... tiens-le droit (angle "+t.a.toFixed(1)+"°)";}
+ else if(t.e===0)txt="Désarmé : tiens-le droit puis ARMER (angle "+t.a.toFixed(1)+"°)";
  if(t.f>=0)txt+=" · "+FIGS[t.f];
  $("etat").textContent=txt;$("etat").style.background=col;
  document.querySelectorAll("[data-m]").forEach(b=>b.classList.toggle("on",+b.dataset.m===t.m));
+ document.querySelectorAll("[data-c]").forEach(b=>b.classList.toggle("on",+b.dataset.c===t.d));
  H.push(t.a);if(H.length>150)H.shift();
  C.width=C.clientWidth;C.height=C.clientHeight;X.strokeStyle="#313843";X.beginPath();X.moveTo(0,C.height/2);X.lineTo(C.width,C.height/2);X.stroke();
  X.strokeStyle="#f2c218";X.lineWidth=2;X.beginPath();H.forEach((a,i)=>{const px=i*C.width/149,py=C.height/2-a*C.height/30;i?X.lineTo(px,py):X.moveTo(px,py);});X.stroke();
@@ -421,10 +470,10 @@ boucle();
 void envoyerJSON(const String& s) { serveur.send(200, "application/json", s); }
 float argF(const char* n, float def) { return serveur.hasArg(n) ? serveur.arg(n).toFloat() : def; }
 void envoyerTelemetrie() {
-  char b[260];
-  snprintf(b, sizeof(b), "{\"a\":%.2f,\"v\":%.3f,\"x\":%.3f,\"pg\":%.0f,\"pd\":%.0f,\"e\":%d,\"m\":%d,\"f\":%d,\"k\":%d,\"o\":%d,\"cg\":%ld,\"cd\":%ld,\"c\":%.1f}",
+  char b[300];
+  snprintf(b, sizeof(b), "{\"a\":%.2f,\"v\":%.3f,\"x\":%.3f,\"pg\":%.0f,\"pd\":%.0f,\"e\":%d,\"m\":%d,\"f\":%d,\"k\":%d,\"o\":%d,\"cg\":%ld,\"cd\":%ld,\"c\":%.1f,\"d\":%d,\"w\":%.1f}",
            (float)(angle - R.zero), (float)vitesse, (float)position, (float)pwmG, (float)pwmD, (int)etat, (int)modeActif,
-           (int)figureActive, (int)verrou, (int)(mpuOK && erreursMPU == 0), (long)cptG, (long)cptD, (float)cap);
+           (int)figureActive, (int)verrou, (int)(mpuOK && erreursMPU == 0), (long)cptG, (long)cptD, (float)cap, (int)conduite, (float)armRestant);
   envoyerJSON(b);
 }
 void envoyerCfg() {
@@ -473,8 +522,9 @@ void routesWeb() {
     envoyerCfg();
   });
   serveur.on("/m", []() { modeActif = constrain((int)argF("n", 0), 0, 2); serveur.send(200, "text/plain", "ok"); });
-  serveur.on("/f", []() { int n = (int)argF("n", -1); if (n >= 0 && n < NB_FIG && etat == ARME) figureDemandee = n; serveur.send(200, "text/plain", "ok"); });
-  serveur.on("/arm", []() { verrou = false; serveur.send(200, "text/plain", "ok"); });
+  serveur.on("/f", []() { int n = (int)argF("n", -1); if (n >= 0 && n < NB_FIG && (etat == ARME || conduite == 1)) figureDemandee = n; serveur.send(200, "text/plain", "ok"); });
+  serveur.on("/arm", []() { demandeArmer = true; serveur.send(200, "text/plain", "ok"); });
+  serveur.on("/cond", []() { int n = constrain((int)argF("n", 0), 0, 1); if (n != conduite) { demandeStop = true; conduite = n; } serveur.send(200, "text/plain", "ok"); });
   serveur.on("/s", []() { demandeStop = true; serveur.send(200, "text/plain", "ok"); });
   serveur.on("/zero", []() { demandeZero = true; serveur.send(200, "text/plain", "ok"); });
   serveur.on("/save", []() { sauver(); bipsADonner = 1; serveur.send(200, "text/plain", "ok"); });
