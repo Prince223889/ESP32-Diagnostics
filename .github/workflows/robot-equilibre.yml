@@ -1,0 +1,36 @@
+name: robot-equilibre
+on:
+  push:
+    branches: [robot-equilibre]
+    paths: ["robot-equilibre/**", ".github/workflows/robot-equilibre.yml"]
+  workflow_dispatch:
+permissions:
+  contents: write
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: arduino/setup-arduino-cli@v2
+      - run: arduino-cli core update-index
+      - run: arduino-cli core install esp32:esp32@3.3.11
+      - name: Compiler le code de test
+        run: arduino-cli compile --fqbn esp32:esp32:esp32 --output-dir out/test robot-equilibre/test_robot_equilibre
+      - name: Compiler le code complet
+        run: arduino-cli compile --fqbn esp32:esp32:esp32 --output-dir out/robot robot-equilibre/robot_equilibre
+      - name: Preparer les fichiers a flasher (adresse 0x0)
+        run: |
+          mkdir -p flash
+          cp out/test/test_robot_equilibre.ino.merged.bin flash/1-test-robot-equilibre-0x0.bin
+          cp out/robot/robot_equilibre.ino.merged.bin flash/2-robot-equilibre-0x0.bin
+          ls -la flash
+      - uses: actions/upload-artifact@v4
+        with:
+          name: robot-equilibre-bin
+          path: flash/*.bin
+      - name: Publier dans la release "robot-equilibre"
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release view robot-equilibre >/dev/null 2>&1 || gh release create robot-equilibre --target "$GITHUB_SHA" --prerelease --title "Robot auto-equilibre - fichiers a flasher" --notes "Fichiers .bin a flasher a l'adresse 0x0 avec ESPFlash (Android, USB OTG). 1 = code de test, 2 = code complet."
+          gh release upload robot-equilibre flash/*.bin --clobber
