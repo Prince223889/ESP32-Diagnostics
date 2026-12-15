@@ -13,7 +13,7 @@
   4. Taper une lettre puis Entree :
        e = encodeurs (tourne une roue d'un tour a la main)
        i = MPU (penche le robot)
-       g = moteur GAUCHE seul (30 % avant puis arriere)  -> batterie ON obligatoire
+       g = moteur GAUCHE seul : la puissance monte de 0 a 70 % (avant), puis pareil en arriere  -> batterie ON obligatoire
        d = moteur DROIT seul
        m = les 2 moteurs ensemble
        z = remettre les compteurs a zero
@@ -36,7 +36,7 @@ const int PIN_BUZZ = 2;
 // ---------------- reglages ----------------
 const int   PWM_FREQ   = 20000;  // 20 kHz : moteurs silencieux
 const int   PWM_BITS   = 8;      // 0..255
-const int   PWM_MAX    = 100;    // LIMITE pour les tests (sur 255) ~40 %
+const int   PWM_MAX    = 180;    // LIMITE pour les tests (sur 255) ~70 %
 const float IMP_TOUR   = 423.0;  // impulsions par tour de roue (5:1 + 3:1), a confirmer
 const float ROUE_MM    = 90.0;
 uint8_t MPU_ADDR = 0x68;
@@ -180,13 +180,13 @@ void loop() {
     } else Serial.println("MPU : pas de reponse");
   }
   else if (mode == 'm' || mode == 'g' || mode == 'd') {
-    // sequence : 2 s avant, 1 s pause, 2 s arriere, puis STOP
-    if (!enCours) { enCours = true; debut = millis(); bip(3, 60); Serial.println("PWM POSITIF 30 % : la roue doit aller vers l'AVANT, et son compteur doit MONTER"); }
+    // sequence : rampe 0 -> 70 % en 4 s (sens +), pause 1 s, rampe 0 -> 70 % en 4 s (sens -), puis STOP
+    if (!enCours) { enCours = true; debut = millis(); bip(3, 60); Serial.println("PWM POSITIF qui monte : la roue doit aller vers l'AVANT, et son compteur doit MONTER"); }
     uint32_t dt = millis() - debut;
     noInterrupts(); long g = compteG, d = compteD; interrupts();
-    int p = (dt < 2000) ? 77 : (dt < 3000 ? 0 : (dt < 5000 ? -77 : 0));
+    int p = (dt < 4000) ? (int)(dt * PWM_MAX / 4000) : (dt < 5000 ? 0 : (dt < 9000 ? -(int)((dt - 5000) * PWM_MAX / 4000) : 0));
     if (mode == 'm') moteurs(p); else if (mode == 'g') { moteur(0, p); moteur(1, 0); } else { moteur(0, 0); moteur(1, p); }
-    if (dt >= 5000) { moteurs(0); enCours = false; mode = 's'; Serial.println("Test moteurs fini. STOP."); }
-    if (enCours) Serial.printf("t=%4lu ms  enc G %6ld  enc D %6ld\n", dt, g, d);
+    if (dt >= 9000) { moteurs(0); enCours = false; mode = 's'; Serial.println("Test moteurs fini. STOP."); }
+    if (enCours) Serial.printf("t=%4lu ms  puissance %4d %%  enc G %6ld  enc D %6ld\n", dt, p * 100 / 255, g, d);
   }
 }
