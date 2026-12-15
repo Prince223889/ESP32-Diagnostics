@@ -12,7 +12,7 @@
 
   AUCUNE bibliotheque a installer : tout vient avec la carte ESP32 dans l'IDE Arduino.
 
-  AVANT LE PREMIER ESSAI : regle les 5 constantes "SENS_..." avec la procedure du PDF.
+  Les SENS (moteurs, encodeurs, angle, rotation) se reglent depuis la page web, rubrique « Sens ».
 */
 
 #include <Arduino.h>
@@ -30,13 +30,13 @@ const int ENC_G_A = 32, ENC_G_B = 33; // encodeur gauche
 const int ENC_D_A = 25, ENC_D_B = 26; // encodeur droit
 const int PIN_BUZZ = 2;
 
-// ======================= SENS (a regler une fois, voir le PDF) =======================
-const int SENS_ANGLE = 1;   // l'angle doit etre POSITIF quand le robot penche en AVANT
-const int SENS_MOT_G = 1;   // PWM positif = roue gauche vers l'AVANT
-const int SENS_MOT_D = 1;   // PWM positif = roue droite vers l'AVANT
-const int SENS_ENC_G = 1;   // le compteur gauche doit MONTER quand la roue va en AVANT
-const int SENS_ENC_D = 1;   // le compteur droit doit MONTER quand la roue va en AVANT
-const int SENS_LACET = 1;   // tourner a GAUCHE doit donner une vitesse de rotation POSITIVE
+// ======================= SENS (modifiables depuis la page, sauvegardes) =======================
+volatile int SENS_ANGLE = 1;   // l'angle doit etre POSITIF quand le robot penche en AVANT
+volatile int SENS_MOT_G = 1;   // PWM positif = roue gauche vers l'AVANT
+volatile int SENS_MOT_D = 1;   // PWM positif = roue droite vers l'AVANT
+volatile int SENS_ENC_G = 1;   // le compteur gauche doit MONTER quand la roue va en AVANT
+volatile int SENS_ENC_D = 1;   // le compteur droit doit MONTER quand la roue va en AVANT
+volatile int SENS_LACET = 1;   // tourner a GAUCHE doit donner une vitesse de rotation POSITIVE
 
 // ======================= ROBOT =======================
 const float IMP_TOUR   = 423.0;          // impulsions par tour de roue (5:1 + 3:1)
@@ -61,7 +61,7 @@ struct Reglages {
   float kc = 3.0f;     // PWM par degre d'erreur de cap (rotation)
   float kcd = 0.6f;    // PWM par degre/s d'erreur de vitesse de rotation
   float zero = 0.0f;   // angle d'equilibre (calibre)
-  float mort = 8.0f;   // zone morte moteur (PWM ajoute pour vaincre le frottement)
+  float mort = 20.0f;  // zone morte moteur (PWM ajoute pour vaincre le frottement du reducteur)
 } R;
 
 // ======================= MODES =======================
@@ -93,6 +93,9 @@ volatile bool verrou = false;            // apres STOP : il faut appuyer sur ARM
 volatile int figureDemandee = -1;
 volatile int figureActive = -1;
 volatile int bipsADonner = 0;
+volatile int testCote = -1, testPwm = 0;      // test moteurs depuis la page (robot desarme)
+volatile uint32_t dernierTest = 0;
+volatile long cptG = 0, cptD = 0;             // compteurs encodeurs (pour la page)
 float biaisGx = 0, biaisGy = 0, biaisGz = 0;
 bool mpuOK = false;
 uint8_t MPU_ADR = 0x68;
@@ -213,6 +216,7 @@ void tacheControle(void*) {
     long cG, cD;
     portENTER_CRITICAL(&muxEnc); cG = encG; cD = encD; portEXIT_CRITICAL(&muxEnc);
     cG *= SENS_ENC_G; cD *= SENS_ENC_D;
+    cptG = cG; cptD = cD;
     float nvG = (cG - histG[iv]) * M_PAR_IMP / (NV * DT), nvD = (cD - histD[iv]) * M_PAR_IMP / (NV * DT);
     histG[iv] = cG; histD[iv] = cD; iv = (iv + 1) % NV;
     vG += 0.3f * (nvG - vG); vD += 0.3f * (nvD - vD);
@@ -230,7 +234,10 @@ void tacheControle(void*) {
     if (etat == ARME && erreursMPU > 10) { etat = DESARME; verrou = true; moteursStop(); bipsADonner = 5; }   // capteur perdu
     if (etat == ARME && fabsf(err) > ANGLE_COUPURE) { etat = TOMBE; moteursStop(); figureActive = -1; fIdx = -1; bipsADonner = 2; }
     if (etat != ARME) {
-      moteursStop();
+      if (testCote >= 0 && millis() - dernierTest < 300) {          // test moteur demande par la page
+        moteur(testCote, (float)testPwm); moteur(1 - testCote, 0);
+        if (testCote == 0) pwmG = testPwm; else pwmD = testPwm;
+      } else { testCote = -1; moteursStop(); }
       if (fabsf(err) > 30) verrou = false;   // robot couche puis releve : on peut re-armer
       if (mpuOK && erreursMPU == 0 && !verrou && fabsf(err) < ANGLE_ARMEMENT && fabsf(gyroP) < 20) tStable += DT; else tStable = 0;
       etat = (tStable > 0) ? ARMEMENT : (etat == TOMBE ? TOMBE : DESARME);
@@ -305,94 +312,165 @@ void tacheControle(void*) {
 const char PAGE[] PROGMEM = R"HTML(<!DOCTYPE html><html lang="fr"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1,user-scalable=no"><title>Robot</title>
 <style>
-*{box-sizing:border-box}body{margin:0;background:#14171c;color:#eef0f3;font:16px system-ui,sans-serif;padding:10px;max-width:520px;margin:auto}
-h1{font-size:22px;margin:4px 0}.st{display:flex;gap:6px;flex-wrap:wrap;margin:6px 0}.st div{background:#1f242b;border-radius:10px;padding:6px 10px;flex:1;min-width:70px}
-.st b{display:block;font-size:20px}.st span{font-size:12px;color:#9aa3af}
-#etat{padding:6px 12px;border-radius:999px;font-weight:700;display:inline-block;background:#555}
-#joy{width:240px;height:240px;border-radius:50%;background:#1f242b;border:3px solid #313843;margin:12px auto;position:relative;touch-action:none}
-#bal{width:80px;height:80px;border-radius:50%;background:#f2c218;position:absolute;left:80px;top:80px}
-.g{display:grid;grid-template-columns:repeat(3,1fr);gap:6px;margin:6px 0}
-button{min-height:46px;border:0;border-radius:10px;background:#2a313a;color:#eef0f3;font-weight:700;font-size:15px}
-button.on{background:#f2c218;color:#111}#stop{background:#d63a3a;min-height:58px;font-size:20px}#arm{background:#2f9e5b;min-height:58px}
-canvas{width:100%;height:90px;background:#1f242b;border-radius:10px}
-details{background:#1f242b;border-radius:10px;padding:8px;margin:8px 0}summary{font-weight:700}
+*{box-sizing:border-box;-webkit-tap-highlight-color:transparent}
+body{margin:0;background:#14171c;color:#eef0f3;font:15px system-ui,sans-serif;padding:8px}
+.wrap{display:grid;gap:8px;max-width:1100px;margin:auto}
+@media (orientation:landscape){.wrap{grid-template-columns:minmax(0,1fr) minmax(0,1.25fr);align-items:start}#jw{position:sticky;top:8px}}
+.card{background:#1f242b;border-radius:12px;padding:8px}
+#etat{display:block;text-align:center;padding:7px;border-radius:10px;font-weight:700;background:#555;font-size:16px}
+#jw{display:flex;flex-direction:column;gap:8px}
+#joy{width:min(72vw,62vh,300px);aspect-ratio:1;border-radius:50%;background:#1f242b;border:3px solid #313843;margin:auto;position:relative;touch-action:none}
+#bal{width:34%;height:34%;border-radius:50%;background:#f2c218;position:absolute;left:33%;top:33%}
+.g{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:6px}
+.g2{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:6px}
+button{min-height:44px;border:0;border-radius:10px;background:#2a313a;color:#eef0f3;font-weight:700;font-size:14px;padding:4px;touch-action:manipulation;user-select:none;-webkit-user-select:none}
+button.on{background:#f2c218;color:#111}
+#stop{background:#d63a3a;font-size:20px;min-height:54px}#arm{background:#2f9e5b;font-size:18px;min-height:54px}
+.st{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:6px}
+.st div{background:#1f242b;border-radius:10px;padding:5px 8px}
+.st b{display:block;font-size:19px}.st span{font-size:12px;color:#9aa3af}
+canvas{width:100%;height:70px;display:block}
+details{background:#1f242b;border-radius:12px;padding:8px}summary{font-weight:700;font-size:16px;padding:4px 0}
 label{display:block;margin:8px 0 0;font-size:14px}input[type=range]{width:100%;height:30px}
-.h{font-size:13px;color:#9aa3af}
-</style></head><body>
-<h1>Robot auto-équilibré <span id="etat">...</span></h1>
-<div class="st"><div><b id="a">0</b><span>angle °</span></div><div><b id="v">0</b><span>vitesse m/s</span></div><div><b id="p">0</b><span>PWM</span></div><div><b id="x">0</b><span>position m</span></div></div>
-<canvas id="c"></canvas>
-<div class="g" style="grid-template-columns:2fr 1fr"><button id="stop">STOP</button><button id="arm">ARMER</button></div>
+.h{font-size:13px;color:#9aa3af;margin:4px 0}
+</style></head><body><div class="wrap">
+<div id="jw">
+<span id="etat">Connexion...</span>
 <div id="joy"><div id="bal"></div></div>
-<div class="h">Mode</div><div class="g" id="modes"></div>
-<div class="h">Figures</div><div class="g" id="figs"></div>
-<details><summary>Réglages PID</summary><div id="pid"></div>
+<div class="g2"><button id="stop">STOP</button><button id="arm">ARMER</button></div>
+</div>
+<div style="display:flex;flex-direction:column;gap:8px">
+<div class="st"><div><b id="a">0</b><span>angle °</span></div><div><b id="v">0</b><span>vitesse m/s</span></div><div><b id="p">0</b><span>PWM G / D</span></div><div><b id="x">0</b><span>position m</span></div></div>
+<div class="card"><canvas id="c"></canvas></div>
+<div class="card"><div class="h">Mode</div><div class="g" id="modes"></div>
+<div class="h" style="margin-top:8px">Figures (robot armé)</div><div class="g" id="figs"></div></div>
+<details><summary>Test des moteurs (robot désarmé, roues en l'air)</summary>
+<div class="h">Maintiens un bouton appuyé : la roue tourne tant que tu appuies.</div>
+<div class="g2"><button data-t="0,1">Gauche ▲ avant</button><button data-t="1,1">Droite ▲ avant</button>
+<button data-t="0,-1">Gauche ▼ arrière</button><button data-t="1,-1">Droite ▼ arrière</button></div>
+<label>Puissance du test : <b id="tpv">50</b> %<input type="range" id="tp" min="10" max="80" step="5" value="50"></label>
+<div class="h">Encodeurs : gauche <b id="cg">0</b> · droit <b id="cd">0</b> (doivent MONTER quand la roue va en avant)</div></details>
+<details><summary>Sens (si quelque chose est à l'envers)</summary>
+<div class="h">Robot désarmé. Appuie pour inverser, puis « Enregistrer ».</div>
+<div class="g" id="sens"></div>
+<div class="h">Angle : doit être + quand le robot penche en avant. Rotation : + en tournant à gauche (cap affiché : <b id="cap">0</b>°).</div></details>
+<details><summary>Réglages PID</summary><div id="pid"></div></details>
 <div class="g"><button id="save">Enregistrer</button><button id="zero">Calibrer le zéro</button><button id="reload">Recharger</button></div>
-<div class="h">« Calibrer le zéro » : robot désarmé, tiens-le bien droit à son point d'équilibre, puis appuie.</div></details>
+<div class="h">« Calibrer le zéro » : robot désarmé, tiens-le droit à son point d'équilibre, puis appuie. Puis « Enregistrer ».</div>
+</div></div>
 <script>
 {
 const $=i=>document.getElementById(i),q=u=>fetch(u).catch(()=>{});
-const MODES=["Normal","Douceur (verre d'eau)","Sport"],FIGS=["Tour 360°","Aller-retour","Carré","Danse","Slalom"];
-const P=[["kp","Kp angle",0,300,1],["kd","Kd angle",0,15,0.1],["ki","Ki angle",0,200,1],["kv","Kv vitesse",0,30,0.1],["kx","Kx position",0,20,0.1],["kc","Kc cap",0,10,0.1],["kcd","Kcd cap",0,3,0.05],["mort","Zone morte",0,40,1]];
+const MODES=["Normal","Douceur (verre)","Sport"],FIGS=["Tour 360°","Aller-retour","Carré","Danse","Slalom"];
+const SENS=[["angle","Angle"],["mg","Moteur G"],["md","Moteur D"],["eg","Encodeur G"],["ed","Encodeur D"],["lacet","Rotation"]];
+const P=[["kp","Kp angle",0,300,1],["kd","Kd angle",0,15,0.1],["ki","Ki angle",0,200,1],["kv","Kv vitesse",0,30,0.1],["kx","Kx position",0,20,0.1],["kc","Kc cap",0,10,0.1],["kcd","Kcd cap",0,3,0.05],["mort","Zone morte (démarrage moteur)",0,80,1]];
 $("modes").innerHTML=MODES.map((m,i)=>`<button data-m="${i}">${m}</button>`).join("");
 $("figs").innerHTML=FIGS.map((m,i)=>`<button data-f="${i}">${m}</button>`).join("");
+$("sens").innerHTML=SENS.map(s=>`<button data-s="${s[0]}">${s[1]} <span id="s_${s[0]}"></span></button>`).join("");
 $("pid").innerHTML=P.map(p=>`<label>${p[1]} : <b id="o_${p[0]}"></b><input type="range" id="r_${p[0]}" min="${p[2]}" max="${p[3]}" step="${p[4]}"></label>`).join("");
 document.querySelectorAll("[data-m]").forEach(b=>b.onclick=()=>q("/m?n="+b.dataset.m));
 document.querySelectorAll("[data-f]").forEach(b=>b.onclick=()=>q("/f?n="+b.dataset.f));
-$("stop").onclick=()=>q("/s");$("arm").onclick=()=>q("/arm");$("save").onclick=()=>q("/save");$("zero").onclick=()=>q("/zero");
-function cfg(){fetch("/cfg").then(r=>r.json()).then(c=>P.forEach(p=>{$("r_"+p[0]).value=c[p[0]];$("o_"+p[0]).textContent=c[p[0]];}));}
-$("reload").onclick=cfg;cfg();
-P.forEach(p=>$("r_"+p[0]).addEventListener("change",e=>{$("o_"+p[0]).textContent=e.target.value;q(`/p?${p[0]}=${e.target.value}`);}));
-P.forEach(p=>$("r_"+p[0]).addEventListener("input",e=>{$("o_"+p[0]).textContent=e.target.value;}));
+function showCfg(c){P.forEach(p=>{$("r_"+p[0]).value=c[p[0]];$("o_"+p[0]).textContent=c[p[0]];});SENS.forEach(s=>$("s_"+s[0]).textContent=c[s[0]]>0?"(+)":"(inversé)");}
+function cfg(){fetch("/cfg").then(r=>r.json()).then(showCfg).catch(()=>{});}
+document.querySelectorAll("[data-s]").forEach(b=>b.onclick=()=>fetch("/sens?n="+b.dataset.s).then(r=>r.json()).then(showCfg).catch(()=>{}));
+$("stop").onclick=()=>q("/s");$("arm").onclick=()=>q("/arm");$("save").onclick=()=>q("/save");$("zero").onclick=()=>q("/zero");$("reload").onclick=cfg;cfg();
+P.forEach(p=>{const r=$("r_"+p[0]);r.addEventListener("input",()=>$("o_"+p[0]).textContent=r.value);r.addEventListener("change",()=>q(`/p?${p[0]}=${r.value}`));});
+$("tp").oninput=()=>$("tpv").textContent=$("tp").value;
 // joystick
-let jv=0,jr=0,act=false;const J=$("joy"),B=$("bal");
-function mv(e){const r=J.getBoundingClientRect();let dx=(e.clientX-r.left-r.width/2)/(r.width/2-40),dy=(e.clientY-r.top-r.height/2)/(r.height/2-40);
- const n=Math.hypot(dx,dy);if(n>1){dx/=n;dy/=n;}jv=-dy;jr=-dx;B.style.left=(80+dx*80)+"px";B.style.top=(80+dy*80)+"px";}
+let jv=0,jr=0,act=false,test=null;const J=$("joy"),B=$("bal");
+function mv(e){const r=J.getBoundingClientRect(),R=r.width/2-r.width*0.17;let dx=(e.clientX-r.left-r.width/2)/R,dy=(e.clientY-r.top-r.height/2)/R;
+ const n=Math.hypot(dx,dy);if(n>1){dx/=n;dy/=n;}jv=-dy;jr=-dx;B.style.left=(33+dx*33)+"%";B.style.top=(33+dy*33)+"%";}
 J.addEventListener("pointerdown",e=>{act=true;J.setPointerCapture(e.pointerId);mv(e);});
 J.addEventListener("pointermove",e=>{if(act)mv(e);});
-const fin=()=>{act=false;jv=jr=0;B.style.left="80px";B.style.top="80px";};
+const fin=()=>{act=false;jv=jr=0;B.style.left="33%";B.style.top="33%";};
 J.addEventListener("pointerup",fin);J.addEventListener("pointercancel",fin);
-setInterval(()=>q(`/j?v=${jv.toFixed(2)}&r=${jr.toFixed(2)}`),150);
-// telemetrie
+// test moteurs : bouton maintenu
+document.querySelectorAll("[data-t]").forEach(b=>{const[c,s]=b.dataset.t.split(",").map(Number);
+ const on=e=>{e.preventDefault();test=[c,s];b.classList.add("on");},off=()=>{test=null;b.classList.remove("on");};
+ b.addEventListener("pointerdown",on);["pointerup","pointerleave","pointercancel"].forEach(t=>b.addEventListener(t,off));});
+// boucle : une requete a la fois (joystick ou test) -> telemetrie en retour
 const C=$("c"),X=C.getContext("2d"),H=[];
-const ET=["Désarmé — tiens-le droit","Armement...","Armé","Tombé — relève-le"],ETV="Stoppé — appuie sur ARMER",COL=["#555","#c99d00","#2f9e5b","#d63a3a"];
-setInterval(()=>fetch("/t").then(r=>r.json()).then(t=>{
- $("a").textContent=t.a.toFixed(1);$("v").textContent=t.v.toFixed(2);$("p").textContent=Math.round(t.p);$("x").textContent=t.x.toFixed(2);
- $("etat").textContent=(t.k&&t.e!==2?ETV:ET[t.e])+(t.f>=0?" · "+FIGS[t.f]:"");$("etat").style.background=COL[t.e];
+const ET=["Désarmé : tiens-le droit","Armement...","Armé","Tombé : relève-le"],COL=["#555","#c99d00","#2f9e5b","#d63a3a"];
+function maj(t){
+ $("a").textContent=t.a.toFixed(1);$("v").textContent=t.v.toFixed(2);$("p").textContent=Math.round(t.pg)+" / "+Math.round(t.pd);$("x").textContent=t.x.toFixed(2);
+ $("cg").textContent=t.cg;$("cd").textContent=t.cd;$("cap").textContent=Math.round(t.c);
+ let txt=ET[t.e],col=COL[t.e];
+ if(!t.o){txt="MPU absent : vérifie SDA 21 / SCL 22";col="#d63a3a";}
+ else if(t.k&&t.e!==2){txt="Stoppé : appuie sur ARMER";col="#555";}
+ else if(t.e===0)txt="Désarmé : tiens-le droit (angle "+t.a.toFixed(1)+"°)";
+ if(t.f>=0)txt+=" · "+FIGS[t.f];
+ $("etat").textContent=txt;$("etat").style.background=col;
  document.querySelectorAll("[data-m]").forEach(b=>b.classList.toggle("on",+b.dataset.m===t.m));
- H.push(t.a);if(H.length>120)H.shift();
+ H.push(t.a);if(H.length>150)H.shift();
  C.width=C.clientWidth;C.height=C.clientHeight;X.strokeStyle="#313843";X.beginPath();X.moveTo(0,C.height/2);X.lineTo(C.width,C.height/2);X.stroke();
- X.strokeStyle="#f2c218";X.lineWidth=2;X.beginPath();H.forEach((a,i)=>{const px=i*C.width/119,py=C.height/2-a*C.height/30;i?X.lineTo(px,py):X.moveTo(px,py);});X.stroke();
-}).catch(()=>{$("etat").textContent="Pas de connexion";$("etat").style.background="#555";}),200);
+ X.strokeStyle="#f2c218";X.lineWidth=2;X.beginPath();H.forEach((a,i)=>{const px=i*C.width/149,py=C.height/2-a*C.height/30;i?X.lineTo(px,py):X.moveTo(px,py);});X.stroke();
 }
-</script></body></html>)HTML";
+function boucle(){
+ const pw=Math.round($("tp").value*2.55);
+ const u=test?`/mt?c=${test[0]}&p=${test[1]*pw}`:`/j?v=${jv.toFixed(2)}&r=${jr.toFixed(2)}`;
+ const ctl=new AbortController(),to=setTimeout(()=>ctl.abort(),800);
+ fetch(u,{signal:ctl.signal}).then(r=>r.json()).then(maj)
+  .catch(()=>{$("etat").textContent="Pas de connexion au robot";$("etat").style.background="#555";})
+  .finally(()=>{clearTimeout(to);setTimeout(boucle,60);});
+}
+boucle();
+}
+</script></body></html>
+)HTML";
 
 void envoyerJSON(const String& s) { serveur.send(200, "application/json", s); }
 float argF(const char* n, float def) { return serveur.hasArg(n) ? serveur.arg(n).toFloat() : def; }
+void envoyerTelemetrie() {
+  char b[260];
+  snprintf(b, sizeof(b), "{\"a\":%.2f,\"v\":%.3f,\"x\":%.3f,\"pg\":%.0f,\"pd\":%.0f,\"e\":%d,\"m\":%d,\"f\":%d,\"k\":%d,\"o\":%d,\"cg\":%ld,\"cd\":%ld,\"c\":%.1f}",
+           (float)(angle - R.zero), (float)vitesse, (float)position, (float)pwmG, (float)pwmD, (int)etat, (int)modeActif,
+           (int)figureActive, (int)verrou, (int)(mpuOK && erreursMPU == 0), (long)cptG, (long)cptD, (float)cap);
+  envoyerJSON(b);
+}
+void envoyerCfg() {
+  char b[360];
+  snprintf(b, sizeof(b), "{\"kp\":%.1f,\"kd\":%.2f,\"ki\":%.1f,\"kv\":%.2f,\"kx\":%.2f,\"kc\":%.2f,\"kcd\":%.2f,\"mort\":%.0f,"
+           "\"angle\":%d,\"mg\":%d,\"md\":%d,\"eg\":%d,\"ed\":%d,\"lacet\":%d}",
+           R.kp, R.kd, R.ki, R.kv, R.kx, R.kc, R.kcd, R.mort, (int)SENS_ANGLE, (int)SENS_MOT_G, (int)SENS_MOT_D, (int)SENS_ENC_G, (int)SENS_ENC_D, (int)SENS_LACET);
+  envoyerJSON(b);
+}
 
 void sauver() {
   prefs.putFloat("kp", R.kp); prefs.putFloat("kd", R.kd); prefs.putFloat("ki", R.ki); prefs.putFloat("kv", R.kv);
   prefs.putFloat("kx", R.kx); prefs.putFloat("kc", R.kc); prefs.putFloat("kcd", R.kcd); prefs.putFloat("zero", R.zero);
   prefs.putFloat("mort", R.mort); prefs.putInt("mode", modeActif);
+  prefs.putInt("sA", SENS_ANGLE); prefs.putInt("sMG", SENS_MOT_G); prefs.putInt("sMD", SENS_MOT_D);
+  prefs.putInt("sEG", SENS_ENC_G); prefs.putInt("sED", SENS_ENC_D); prefs.putInt("sL", SENS_LACET);
 }
 void charger() {
   R.kp = prefs.getFloat("kp", R.kp); R.kd = prefs.getFloat("kd", R.kd); R.ki = prefs.getFloat("ki", R.ki);
   R.kv = prefs.getFloat("kv", R.kv); R.kx = prefs.getFloat("kx", R.kx); R.kc = prefs.getFloat("kc", R.kc);
   R.kcd = prefs.getFloat("kcd", R.kcd); R.zero = prefs.getFloat("zero", R.zero); R.mort = prefs.getFloat("mort", R.mort);
   modeActif = constrain(prefs.getInt("mode", 0), 0, 2);
+  SENS_ANGLE = prefs.getInt("sA", 1) < 0 ? -1 : 1; SENS_MOT_G = prefs.getInt("sMG", 1) < 0 ? -1 : 1;
+  SENS_MOT_D = prefs.getInt("sMD", 1) < 0 ? -1 : 1; SENS_ENC_G = prefs.getInt("sEG", 1) < 0 ? -1 : 1;
+  SENS_ENC_D = prefs.getInt("sED", 1) < 0 ? -1 : 1; SENS_LACET = prefs.getInt("sL", 1) < 0 ? -1 : 1;
 }
 
 void routesWeb() {
   serveur.on("/", []() { serveur.send_P(200, "text/html", PAGE); });
-  serveur.on("/t", []() {
-    char b[160];
-    snprintf(b, sizeof(b), "{\"a\":%.2f,\"v\":%.3f,\"x\":%.3f,\"p\":%.0f,\"e\":%d,\"m\":%d,\"f\":%d,\"k\":%d}",
-             (float)(angle - R.zero), (float)vitesse, (float)position, (float)((pwmG + pwmD) * 0.5f), (int)etat, (int)modeActif, (int)figureActive, (int)verrou);
-    envoyerJSON(b);
-  });
-  serveur.on("/j", []() {
+  serveur.on("/t", []() { envoyerTelemetrie(); });
+  serveur.on("/j", []() {   // joystick + reponse avec la telemetrie (une seule requete)
     joyV = constrain(argF("v", 0), -1.0f, 1.0f); joyR = constrain(argF("r", 0), -1.0f, 1.0f);
-    dernierJoy = millis(); serveur.send(200, "text/plain", "ok");
+    dernierJoy = millis(); envoyerTelemetrie();
+  });
+  serveur.on("/mt", []() {  // test moteur : c = 0 gauche / 1 droit, p = -200..200 (robot desarme seulement)
+    if (etat != ARME) { testCote = constrain((int)argF("c", 0), 0, 1); testPwm = constrain((int)argF("p", 0), -200, 200); dernierTest = millis(); }
+    envoyerTelemetrie();
+  });
+  serveur.on("/sens", []() {
+    String n = serveur.hasArg("n") ? serveur.arg("n") : String("");
+    if (etat != ARME) {
+      if (n == "angle") SENS_ANGLE = -SENS_ANGLE; else if (n == "mg") SENS_MOT_G = -SENS_MOT_G;
+      else if (n == "md") SENS_MOT_D = -SENS_MOT_D; else if (n == "eg") SENS_ENC_G = -SENS_ENC_G;
+      else if (n == "ed") SENS_ENC_D = -SENS_ENC_D; else if (n == "lacet") SENS_LACET = -SENS_LACET;
+    }
+    envoyerCfg();
   });
   serveur.on("/m", []() { modeActif = constrain((int)argF("n", 0), 0, 2); serveur.send(200, "text/plain", "ok"); });
   serveur.on("/f", []() { int n = (int)argF("n", -1); if (n >= 0 && n < NB_FIG && etat == ARME) figureDemandee = n; serveur.send(200, "text/plain", "ok"); });
@@ -405,12 +483,7 @@ void routesWeb() {
     R.kx = argF("kx", R.kx); R.kc = argF("kc", R.kc); R.kcd = argF("kcd", R.kcd); R.mort = argF("mort", R.mort);
     serveur.send(200, "text/plain", "ok");
   });
-  serveur.on("/cfg", []() {
-    char b[220];
-    snprintf(b, sizeof(b), "{\"kp\":%.1f,\"kd\":%.2f,\"ki\":%.1f,\"kv\":%.2f,\"kx\":%.2f,\"kc\":%.2f,\"kcd\":%.2f,\"mort\":%.0f}",
-             R.kp, R.kd, R.ki, R.kv, R.kx, R.kc, R.kcd, R.mort);
-    envoyerJSON(b);
-  });
+  serveur.on("/cfg", []() { envoyerCfg(); });
   serveur.onNotFound([]() { serveur.send(404, "text/plain", "?"); });
 }
 
