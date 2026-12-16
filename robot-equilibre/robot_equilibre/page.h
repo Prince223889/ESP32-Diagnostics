@@ -39,12 +39,23 @@ a{color:#f2c218}
 <div id="joy"><div id="bal"></div></div>
 </div>
 <div style="display:flex;flex-direction:column;gap:8px">
+<details id="mer" open><summary>Mise en route (à faire une fois)</summary>
+<div class="h"><b>1.</b> Tiens le robot <b>bien droit</b> (comme s'il tenait tout seul), immobile, puis appuie :</div>
+<button id="c1" style="width:100%">Étape 1 : robot DROIT</button>
+<div class="h"><b>2.</b> Penche-le <b>vers l'AVANT</b> d'environ 30°, immobile, puis appuie :</div>
+<button id="c2" style="width:100%">Étape 2 : robot penché en AVANT</button>
+<div class="h"><b>3.</b> Pose-le au sol, tiens-le droit du bout des doigts sans serrer (roues au sol), puis :</div>
+<button id="c3" style="width:100%">Étape 3 : sens des roues (automatique)</button>
+<div class="h"><b>4.</b> « Autoriser l'armement », relève-le doucement : il démarre tout seul. Lâche-le aussitôt.</div>
+<div class="msg" id="cm"></div>
+</details>
 <div class="st"><div><b id="a">0</b><span>angle °</span></div><div><b id="v">0</b><span>vitesse m/s</span></div><div><b id="p">0</b><span>moteurs G / D</span></div><div><b id="x">0</b><span>position m</span></div></div>
 <div class="card"><canvas id="c"></canvas></div>
 <div class="card"><div class="h">Mode</div><div class="g" id="modes"></div>
 <div class="h" style="margin-top:8px">Figures</div><div class="g" id="figs"></div></div>
 
 <details open><summary>Réglage simple (sans PID)</summary>
+<div class="h">5 = valeurs calculées pour ton robot (LQR).</div>
 <div class="h">Regarde le robot, puis appuie sur ce que tu vois. Chaque appui corrige un peu. « Enregistrer » quand c'est bien.</div>
 <div class="g2"><button data-y="0">Ça tremble / vibre</button><button data-y="1">Ça se balance lentement</button>
 <button data-y="2">Ça tombe mollement</button><button data-y="3">Ça part en roulant</button>
@@ -57,7 +68,7 @@ a{color:#f2c218}
 </details>
 
 <details><summary>Sens et calibrage</summary>
-<div class="h">Auto-calibrage : robot AU SOL, désarmé, retenu par une ficelle. Il bouge chaque roue un instant et règle tout seul les sens.</div>
+<div class="h">Auto-calibrage : robot AU SOL, désarmé, tenu droit du bout des doigts. Il bouge chaque roue un instant et règle tout seul les sens. (Fais d'abord les étapes 1 et 2 du capteur.)</div>
 <button id="auto" style="width:100%">Auto-calibrage des sens</button>
 <div class="msg" id="am"></div>
 <div class="h">Ou à la main (robot désarmé) :</div>
@@ -73,7 +84,7 @@ a{color:#f2c218}
 <label>Puissance du test : <b id="tpv">50</b> %<input type="range" id="tp" min="10" max="80" step="5" value="50"></label>
 <div class="h">Encodeurs : gauche <b id="cg">0</b> · droit <b id="cd">0</b> (doivent MONTER quand la roue va en avant)</div></details>
 
-<details><summary>Expert (PID)</summary><div id="pid"></div></details>
+<details><summary>Expert (LQR)</summary><div class="h">Valeurs calculées par LQR pour ton robot. Boucle de contrôle : <b id="lp">-</b> ms (doit rester près de 2).</div><div id="pid"></div></details>
 <div class="g"><button id="save">Enregistrer</button><button id="reload">Recharger</button><button onclick="location.href='/update'">Mise à jour Wi-Fi</button></div>
 </div></div>
 <script>
@@ -81,8 +92,8 @@ a{color:#f2c218}
 const $=i=>document.getElementById(i),q=u=>fetch(u).catch(()=>{});
 const MODES=["Normal","Douceur (verre)","Sport"];
 const FIGS=["Tour 360°","Aller-retour","Carré","Danse","Slalom","Cercle","Huit","Toupie","Salut","Zigzag","Patrouille","Démo"];
-const SENS=[["angle","Angle"],["mg","Moteur G"],["md","Moteur D"],["eg","Encodeur G"],["ed","Encodeur D"],["lacet","Rotation"]];
-const P=[["kp","Kp angle",0,300,1],["kd","Kd angle",0,15,0.1],["ki","Ki angle",0,200,1],["kv","Kv vitesse",0,30,0.1],["kx","Kx position",0,20,0.1],["kc","Kc cap",0,10,0.1],["kcd","Kcd cap",0,3,0.05],["mort","Zone morte (démarrage moteur)",0,80,1]];
+const SENS=[["mg","Moteur G"],["md","Moteur D"],["eg","Encodeur G"],["ed","Encodeur D"],["lacet","Rotation"]];
+const P=[["kp","Kp angle",0,200,1],["kd","Kd angle",0,8,0.05],["ki","Ki angle",0,200,1],["kv","Kv vitesse",0,45,0.5],["kx","Kx position",0,35,0.5],["kix","Mémoire position",0,20,0.5],["kc","Kc cap",0,10,0.1],["kcd","Kcd cap",0,3,0.05],["mort","Zone morte (démarrage moteur)",0,40,1],["fg","Filtre anti-vibration (Hz)",5,100,1],["tv","Fusion vitesse gyro/encodeurs (s)",0,1,0.01],["ks","Amortissement doux à faible puissance",0.2,1,0.05]];
 const CUT=["","Coupé : il est tombé (plus de 40°)","Coupé : emballement (roues en l'air ? un sens inversé ?)","Coupé : capteur MPU perdu","Arrêté avec STOP"];
 $("modes").innerHTML=MODES.map((m,i)=>`<button data-m="${i}">${m}</button>`).join("");
 $("figs").innerHTML=FIGS.map((m,i)=>`<button data-f="${i}">${m}</button>`).join("");
@@ -91,9 +102,11 @@ $("pid").innerHTML=P.map(p=>`<label>${p[1]} : <b id="o_${p[0]}"></b><input type=
 let T={e:0,d:0,o:1},CFG={};
 const msg=t=>{$("msg").textContent=t;clearTimeout(msg.t);msg.t=setTimeout(()=>$("msg").textContent="",5000);};
 // reglage simple <-> PID
-const f2kp=f=>Math.round(50+f*17),kp2f=k=>Math.round((k-50)/17*2)/2;
-const d2kd=d=>+(d*0.9).toFixed(2),kd2d=k=>Math.round(k/0.9*2)/2;
-const s2kv=s=>+(s*2.3).toFixed(2),s2kx=s=>+(s*1.14).toFixed(2),kv2s=k=>Math.round(k/2.3*2)/2;
+// 5 = valeurs calculees (LQR) ; 10 = le double ; 1 = un cinquieme
+const r2=v=>Math.round(v*2)/2;
+const f2kp=f=>Math.round(CFG.dkp*f/5),kp2f=k=>r2(k/CFG.dkp*5);
+const d2kd=d=>+(CFG.dkd*d/5).toFixed(2),kd2d=k=>r2(k/CFG.dkd*5);
+const s2kv=s=>+(CFG.dkv*s/5).toFixed(2),s2kx=s=>+(CFG.dkx*s/5).toFixed(2),kv2s=k=>r2(k/CFG.dkv*5);
 function showCfg(c){CFG=c;
  P.forEach(p=>{$("r_"+p[0]).value=c[p[0]];$("o_"+p[0]).textContent=c[p[0]];});
  SENS.forEach(s=>$("s_"+s[0]).textContent=c[s[0]]>0?"(+)":"(inversé)");
@@ -115,6 +128,8 @@ $("arm").onclick=()=>{q("/arm");msg("OK : relève le robot droit, il démarre to
 $("save").onclick=()=>{q("/save");msg("Enregistré");};$("reload").onclick=cfg;
 $("zero").onclick=()=>{q("/zero");msg("Zéro calibré. Couche puis relève le robot (ou « Autoriser l'armement »).");};
 $("auto").onclick=()=>{if(T.d===1){msg("Passe d'abord en mode Équilibre, robot au sol");return;}q("/auto");};
+$("c1").onclick=()=>q("/cal?e=1");$("c2").onclick=()=>q("/cal?e=2");
+$("c3").onclick=()=>{if(T.d===1){q("/cond?n=0");}if(!T.co){msg("Fais d'abord les étapes 1 et 2");return;}q("/auto");};
 P.forEach(p=>{const r=$("r_"+p[0]);r.addEventListener("input",()=>$("o_"+p[0]).textContent=r.value);r.addEventListener("change",()=>J2(`/p?${p[0]}=${r.value}`));});
 $("sf").oninput=()=>$("o_f").textContent=$("sf").value;$("sf").onchange=()=>J2("/p?kp="+f2kp(+$("sf").value));
 $("sd").oninput=()=>$("o_d").textContent=$("sd").value;$("sd").onchange=()=>J2("/p?kd="+d2kd(+$("sd").value));
@@ -136,10 +151,13 @@ const C=$("c"),X=C.getContext("2d"),H=[];
 function maj(t){T=t;
  $("a").textContent=t.a.toFixed(1);$("v").textContent=t.v.toFixed(2);$("p").textContent=Math.round(t.pg)+" / "+Math.round(t.pd);$("x").textContent=t.x.toFixed(2);
  $("cg").textContent=t.cg;$("cd").textContent=t.cd;$("cap").textContent=Math.round(t.c);
- $("am").textContent=t.am||"";$("rm").textContent=t.rm||"";
+ $("am").textContent=t.am||"";$("rm").textContent=t.rm||"";$("cm").textContent=t.cm||"";$("lp").textContent=(t.lp/1000).toFixed(1);
+ if(t.au>=0)$("cm").textContent="Étape 3 : "+(t.am||"");else if(t.am&&t.co&&!t.cm)$("cm").textContent=t.am;
  let txt="",col="#555";
  if(t.d===1){txt="Mode ROUES : le joystick pilote les roues";col="#1f5fbf";}
  else if(!t.o){txt="MPU absent : vérifie SDA 21 / SCL 22";col="#d63a3a";}
+ if(maj.co===undefined){maj.co=t.co;$("mer").open=!t.co;}
+ else if(!t.co){txt="Fais d'abord la MISE EN ROUTE (étapes 1 et 2)";col="#c99d00";}
  else if(t.au>=0){txt="Auto-calibrage en cours...";col="#c99d00";}
  else if(t.e===2){txt="Armé : en équilibre";col="#2f9e5b";}
  else if(t.e===1){txt="Prêt : amène-le doucement à la verticale, il démarre tout seul, lâche-le aussitôt";col="#c99d00";}

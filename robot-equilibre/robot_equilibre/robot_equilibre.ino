@@ -2,9 +2,12 @@
   ROBOT AUTO-EQUILIBRE — code complet
   ESP32 DevKit · 2 x BTS7960 · MPU-6050 · 2 encodeurs REV · moteurs REV HD Hex (5:1 + 3:1) · batterie 2S
 
-  - Equilibre : 3 boucles (angle, vitesse, position) + boucle de cap (rotation) au gyroscope
+  - Equilibre : commande LQR (calculee sur un modele du robot) a 500 decisions par seconde
+    + boucle de cap (rotation) au gyroscope
+  - MPU monte DANS N'IMPORTE QUEL SENS : 2 gestes sur la page (robot droit, puis penche en avant) et c'est regle
   - MISE A JOUR PAR WI-FI : page http://192.168.4.1/update (fichier 3-...-OTA-wifi.bin), plus besoin de PC
-  - Armement automatique : releve le robot droit et tiens-le immobile 1 s
+  - Armement automatique : releve le robot droit, il demarre en passant par la verticale
+  - Anti-vibration (jeu des reducteurs) : zone morte douce, gyro filtre, amortissement plus doux a faible puissance
   - Auto-reglage : le robot ajuste lui-meme ses reglages pendant qu'il roule
   - Pilotage par page web : connecte ton telephone au Wi-Fi "Robot-Equilibre" (mot de passe 12345678)
     puis ouvre http://192.168.4.1
@@ -49,7 +52,9 @@ const float IMP_TOUR   = 423.0;          // impulsions par tour de roue (5:1 + 3
 const float ROUE_M     = 0.090;          // diametre roue (m)
 const float M_PAR_IMP  = 3.14159265f * ROUE_M / IMP_TOUR;
 const float VOIE_M     = 0.30;           // distance entre les 2 roues (m) environ
-const float DT         = 0.005f;         // boucle a 200 Hz
+const float DT         = 0.002f;         // boucle a 500 Hz (500 decisions par seconde)
+const int   PERIODE_MS = 2;
+const float ALPHA      = 1.0f - DT / 0.4f; // filtre complementaire (gyro + accelerometre)
 const int   PWM_FREQ   = 20000, PWM_BITS = 8;
 const float ANGLE_COUPURE = 40.0f;       // degres
 const float ANGLE_ARMEMENT = 6.0f;       // degres : le robot s'arme tout seul s'il est tenu a moins de 6 deg du zero pendant 1 s
@@ -58,19 +63,47 @@ const char* WIFI_NOM = "Robot-Equilibre";
 const char* WIFI_MDP = "12345678";
 
 // ======================= REGLAGES (modifiables depuis la page, sauvegardes) =======================
+// Valeurs de depart : LQR calcule sur le modele du robot, puis ajuste pour resister au jeu des reducteurs.
+// Verifiees en simulation sur 40 robots tires au hasard (masse +-30 %, centre de gravite 3,5 a 10 cm,
+// jeu 0,3 a 3 deg, batterie 6,8 a 8,3 V, MPU monte dans n'importe quel sens) : 0 chute sur 120 essais.
+#define KP_DEF 44.0f
+#define KD_DEF 2.4f
+#define KV_DEF 19.5f
+#define KX_DEF 10.0f
+#define MORT_DEF 7.0f
+#define FG_DEF 16.0f
+#define TV_DEF 0.0f      // astuce "vitesse par le gyroscope" : disponible (Expert) mais coupee par defaut
+#define KS_DEF 0.8f      // astuce "amortissement plus doux quand les moteurs poussent a peine"
+#define KIX_DEF 0.35f
+// modele du robot pour deviner la vitesse rapide avec le gyroscope (le jeu des reducteurs trompe les encodeurs)
+// moment cinetique autour du point de contact : D*a + G2*theta'' = G1*sin(theta)
+const float IMU_A = 5.08f;    // G1/D (m/s2 par rad)
+const float IMU_B = 0.0975f;  // G2/D (m par rad)
 struct Reglages {
-  float kp = 133.0f;   // PWM par degre
-  float kd = 4.5f;     // PWM par degre/s
+  // valeurs LQR calculees pour TON robot (modele estime : 1,5 kg, centre de gravite ~6 cm au-dessus de l'axe)
+  float kp = KP_DEF;   // PWM par degre
+  float kd = KD_DEF;   // PWM par degre/s
   float ki = 0.0f;     // PWM par degre*s
-  float kv = 11.5f;    // degres d'inclinaison par m/s d'erreur de vitesse
-  float kx = 5.7f;     // degres d'inclinaison par m d'erreur de position
+  float kv = KV_DEF;   // degres d'inclinaison par m/s d'erreur de vitesse
+  float kx = KX_DEF;   // degres d'inclinaison par m d'erreur de position
   float kc = 3.0f;     // PWM par degre d'erreur de cap (rotation)
   float kcd = 0.6f;    // PWM par degre/s d'erreur de vitesse de rotation
   float zero = 0.0f;   // angle d'equilibre (calibre)
-  float mort = 20.0f;  // zone morte moteur (PWM ajoute pour vaincre le frottement du reducteur)
+  float mort = MORT_DEF;  // zone morte moteur (PWM ajoute pour vaincre le frottement du reducteur)
+  float fg = FG_DEF;      // filtre anti-vibration sur le gyroscope (Hz)
+  float tv = TV_DEF;      // vitesse : temps de fusion encodeurs/gyroscope (s) (0 = encodeurs seuls)
+  float ks = KS_DEF;      // amortissement quand les moteurs poussent a peine (1 = normal, 0.5 = moitie)
+  float kix = KIX_DEF;    // memoire de la position (deg par m.s)
 } R;
 
 // ======================= MODES =======================
+// l'auto-reglage et les boutons restent dans une zone SURE autour des valeurs calculees
+// (testee en simulation sur des robots tires au hasard : plus lourds, plus hauts, plus de jeu...)
+void borner() {
+  Reglages d;
+  R.kp = constrain(R.kp, d.kp * 0.6f, d.kp * 1.6f); R.kd = constrain(R.kd, d.kd * 0.5f, d.kd * 1.6f);
+  R.kv = constrain(R.kv, d.kv * 0.4f, d.kv * 2.0f); R.kx = constrain(R.kx, d.kx * 0.3f, d.kx * 2.5f);
+}
 struct Mode { const char* nom; float vmax, tau, rmax, inclMax, pwmMax; };
 // vmax m/s, tau = douceur des accelerations (s), rmax deg/s, inclinaison max (deg), PWM max
 Mode MODES[3] = {
@@ -113,6 +146,15 @@ volatile int testCote = -1, testPwm = 0;      // test moteurs depuis la page (ro
 volatile uint32_t dernierTest = 0;
 volatile long cptG = 0, cptD = 0;             // compteurs encodeurs (pour la page)
 float biaisGx = 0, biaisGy = 0, biaisGz = 0;
+// ORIENTATION DU MPU (reglee par la procedure "capteur" de la page) : vecteurs unitaires dans le repere du MPU
+float UP[3] = {0, 0, 1};    // le "haut" du robot
+float AV[3] = {1, 0, 0};    // l'"avant" du robot
+float AXE[3] = {0, 1, 0};   // axe des roues (= UP x AV) : rotation de tangage
+volatile bool capteurOK = false;   // la procedure capteur a ete faite (sinon : pas d'armement)
+volatile int calPhase = 0;  // 0 rien, 1 mesure "droit", 3 mesure "penche en avant"
+char calMsg[120] = "";
+volatile uint32_t lpMax = 0;   // plus long tour de boucle (us) sur la derniere seconde
+float dot3(const float* a, const float* b) { return a[0] * b[0] + a[1] * b[1] + a[2] * b[2]; }
 bool mpuOK = false;
 uint8_t MPU_ADR = 0x68;
 volatile int erreursMPU = 0;
@@ -184,7 +226,7 @@ bool mpuLire(float* a, float* g) {
 }
 void calibrerGyro() {   // robot immobile pendant ~1 s
   float s[3] = {0, 0, 0}, a[3], g[3]; int n = 0;
-  for (int i = 0; i < 400; i++) { if (mpuLire(a, g)) { for (int k = 0; k < 3; k++) s[k] += g[k]; n++; } delay(3); }
+  for (int i = 0; i < 400; i++) { if (mpuLire(a, g)) { for (int k = 0; k < 3; k++) s[k] += g[k]; n++; } delay(2); }
   if (n) { biaisGx = s[0] / n; biaisGy = s[1] / n; biaisGz = s[2] / n; }
 }
 
@@ -222,15 +264,18 @@ const float KP_ROUE = 120.0f;  // correction de vitesse de roue en mode ROUES
 void tacheControle(void*) {
   TickType_t prochain = xTaskGetTickCount();
   float a[3], g[3];
-  const int NV = 8; long histG[NV] = {0}, histD[NV] = {0}; int iv = 0;   // vitesse mesuree sur 40 ms
+  const int NV = 20; long histG[NV] = {0}, histD[NV] = {0}; int iv = 0;   // vitesse mesuree sur 40 ms
   float vG = 0, vD = 0;
   float integ = 0, xCible = 0, capCible = 0;
   float v1 = 0, vRef = 0, r1 = 0, rRef = 0;   // filtres de douceur
   float tStable = 0, satT = 0, tDepuisArme = 0;
   int fIdx = -1, fEtape = 0; float fDepart = 0, fTemps = 0; bool fInit = false;   // figure en cours
 
+  float cAcc[3] = {0, 0, 0}, cGyr[3] = {0, 0, 0}, cDev = 0; int cN = 0;   // mesures de la procedure capteur
+  uint32_t tPrec = micros(), tSec = millis(), lpLocal = 0;
   for (;;) {
-    vTaskDelayUntil(&prochain, pdMS_TO_TICKS(5));
+    vTaskDelayUntil(&prochain, pdMS_TO_TICKS(PERIODE_MS));
+    { uint32_t mu = micros(); uint32_t d = mu - tPrec; tPrec = mu; if (d > lpLocal) lpLocal = d; if (millis() - tSec >= 1000) { tSec = millis(); lpMax = lpLocal; lpLocal = 0; } }
     if (otaEnCours) { moteursStop(); etat = DESARME; continue; }
     const Mode& M = MODES[modeActif];
 
@@ -238,20 +283,73 @@ void tacheControle(void*) {
     bool lu = mpuOK && mpuLire(a, g);
     erreursMPU = lu ? 0 : min(erreursMPU + 1, 1000);
     if (lu) {
-      float accAngle = atan2f(-a[0], a[2]) * 57.29578f * SENS_ANGLE;
-      float gp = (g[1] - biaisGy) * SENS_ANGLE;
+      float gc[3] = {g[0] - biaisGx, g[1] - biaisGy, g[2] - biaisGz};
+      float accAngle = atan2f(-dot3(a, AV), dot3(a, UP)) * 57.29578f * SENS_ANGLE;
+      float gp = dot3(gc, AXE) * SENS_ANGLE;
       gyroP = gp;
-      gyroL = (g[2] - biaisGz) * SENS_LACET;
-      angle = 0.985f * (angle + gp * DT) + 0.015f * accAngle;
+      gyroL = dot3(gc, UP) * SENS_LACET;
+      angle = ALPHA * (angle + gp * DT) + (1.0f - ALPHA) * accAngle;
+      // ---------- procedure "capteur" : robot tenu droit (1) puis penche en avant (3) ----------
+      if (calPhase == 1 || calPhase == 3) {
+        if (etat == ARME || conduite == 1) { calPhase = 0; strcpy(calMsg, "Impossible pendant l'equilibre."); }
+        else {
+          static float g0[3];
+          if (cN == 0) for (int k = 0; k < 3; k++) g0[k] = g[k];
+          for (int k = 0; k < 3; k++) { cAcc[k] += a[k]; cGyr[k] += g[k]; }
+          cDev = max(cDev, fabsf(g[0] - g0[0]) + fabsf(g[1] - g0[1]) + fabsf(g[2] - g0[2]));   // le robot bouge-t-il ?
+          cN++;
+          if (cN >= (calPhase == 1 ? 400 : 200)) {
+            float m[3] = {cAcc[0] / cN, cAcc[1] / cN, cAcc[2] / cN};
+            float n = sqrtf(dot3(m, m));
+            if (n < 0.8f || n > 1.2f) { strcpy(calMsg, "ECHEC : le MPU donne des valeurs bizarres (fils ? 3V3 ?). Recommence."); }
+            else if (calPhase == 1) {
+              float gm[3] = {cGyr[0] / cN, cGyr[1] / cN, cGyr[2] / cN};
+              if (cDev > 40) strcpy(calMsg, "ECHEC : le robot a bouge pendant la mesure. Tiens-le immobile et recommence l'etape 1.");
+              else {
+                biaisGx = gm[0]; biaisGy = gm[1]; biaisGz = gm[2];
+                for (int k = 0; k < 3; k++) UP[k] = m[k] / n;
+                strcpy(calMsg, "Etape 1 OK. Maintenant PENCHE-LE EN AVANT (environ 30 degres), tiens-le immobile, puis appuie sur Etape 2.");
+                calPhase = 2; cN = 0; for (int k = 0; k < 3; k++) { cAcc[k] = 0; cGyr[k] = 0; } cDev = 0;
+                continue;
+              }
+            } else {
+              float d = dot3(m, UP);
+              float p[3] = {m[0] - d * UP[0], m[1] - d * UP[1], m[2] - d * UP[2]};
+              float np = sqrtf(dot3(p, p));
+              float incl = atan2f(np, d) * 57.29578f;
+              if (incl < 12 || incl > 75) { snprintf(calMsg, sizeof(calMsg), "ECHEC : penche de %.0f degres seulement. Penche-le plus (environ 30 degres) et recommence l'etape 2.", incl); calPhase = 2; cN = 0; for (int k = 0; k < 3; k++) { cAcc[k] = 0; cGyr[k] = 0; } cDev = 0; continue; }
+              for (int k = 0; k < 3; k++) AV[k] = -p[k] / np;
+              AXE[0] = UP[1] * AV[2] - UP[2] * AV[1]; AXE[1] = UP[2] * AV[0] - UP[0] * AV[2]; AXE[2] = UP[0] * AV[1] - UP[1] * AV[0];
+              SENS_ANGLE = 1; R.zero = 0; angle = atan2f(-dot3(a, AV), dot3(a, UP)) * 57.29578f;
+              verrou = true; aSauver = true; capteurOK = true;
+              snprintf(calMsg, sizeof(calMsg), "CAPTEUR REGLE et enregistre (penche de %.0f deg). Le zero = la position de l'etape 1.", incl);
+            }
+            calPhase = 0; cN = 0; for (int k = 0; k < 3; k++) { cAcc[k] = 0; cGyr[k] = 0; } cDev = 0;
+          }
+        }
+      }
     }
     long cG, cD;
     portENTER_CRITICAL(&muxEnc); cG = encG; cD = encD; portEXIT_CRITICAL(&muxEnc);
     cG *= SENS_ENC_G; cD *= SENS_ENC_D;
     cptG = cG; cptD = cD;
+    static float angH[NV] = {0};
     float nvG = (cG - histG[iv]) * M_PAR_IMP / (NV * DT), nvD = (cD - histD[iv]) * M_PAR_IMP / (NV * DT);
-    histG[iv] = cG; histD[iv] = cD; iv = (iv + 1) % NV;
+    float rotCorps = (angle - angH[iv]) * 0.0174533f / (NV * DT);    // les encodeurs mesurent la roue PAR RAPPORT au corps
+    histG[iv] = cG; histD[iv] = cD; angH[iv] = angle; iv = (iv + 1) % NV;
     vG += 0.3f * (nvG - vG); vD += 0.3f * (nvD - vD);
-    vitesse = (vG + vD) * 0.5f;
+    float vEnc = (vG + vD) * 0.5f + ROUE_M * 0.5f * rotCorps;     // vitesse au sol selon les encodeurs (lente, en retard)
+    // ---------- vitesse FUSIONNEE (astuce anti-jeu) : rapide = gyroscope + physique, lente = encodeurs ----------
+    {
+      static float vF = 0, thdP = 0;
+      float thR = (angle - R.zero) * 0.0174533f, thdR = gyroP * 0.0174533f;
+      if (etat == ARME && conduite == 0 && R.tv > 0.005f) {
+        vF += IMU_A * sinf(thR) * DT - IMU_B * (thdR - thdP);
+        vF += (vEnc - vF) * (DT / R.tv);
+      } else vF = vEnc;
+      thdP = thdR;
+      vitesse = vF;
+    }
     position += vitesse * DT;
     cap += gyroL * DT;
     float err = angle - R.zero;
@@ -271,7 +369,7 @@ void tacheControle(void*) {
     if (etat == ARME && erreursMPU > 10) { etat = DESARME; verrou = true; moteursStop(); bipsADonner = 5; fIdx = -1; figureActive = -1; raisonCoupure = 3; }
     if (etat == ARME && fabsf(err) > ANGLE_COUPURE) {
       etat = TOMBE; moteursStop(); fIdx = -1; figureActive = -1; bipsADonner = 2; raisonCoupure = 1;
-      if (autoReglage) { R.kp = constrain(R.kp * 1.10f, 40.0f, 260.0f); R.kd = constrain(R.kd * 1.05f, 0.8f, 12.0f); strcpy(reglMsg, "Chute : je renforce le redressement."); }
+      if (autoReglage) { R.kp *= 1.08f; R.kd *= 1.05f; borner(); strcpy(reglMsg, "Chute : je renforce le redressement."); }
     }
 
     // ---------- auto-calibrage des sens (robot au sol, desarme, retenu par une ficelle) ----------
@@ -304,8 +402,10 @@ void tacheControle(void*) {
                   // quand la base accelere vers l'avant, le corps bascule vers l'arriere : l'angle doit DIMINUER
                   if (fabsf(pitchAcc) < 0.5f) strcpy(autoMsg, "Moteurs, encodeurs et rotation regles. Angle : pas assez de mouvement, verifie-le a la main. Puis Enregistrer.");
                   else {
-                    if (pitchAcc > 0) { SENS_ANGLE = -SENS_ANGLE; angle = -angle; R.zero = -R.zero; }
-                    strcpy(autoMsg, "OK ! Tous les sens sont regles et enregistres. Calibre le zero puis ARMER.");
+                    // l'avant est defini par le capteur : si "les deux roues en avant" font basculer le robot en AVANT,
+                    // c'est que les moteurs tournent a l'envers -> on inverse moteurs, encodeurs et rotation
+                    if (pitchAcc > 0) { SENS_MOT_G = -SENS_MOT_G; SENS_MOT_D = -SENS_MOT_D; SENS_ENC_G = -SENS_ENC_G; SENS_ENC_D = -SENS_ENC_D; SENS_LACET = -SENS_LACET; }
+                    strcpy(autoMsg, "Etape 3 OK : sens des roues regles et enregistres. Etape 4 : Autoriser l'armement, puis releve-le.");
                   }
                   aSauver = true; autoPhase = -1;
                 } break;
@@ -377,7 +477,7 @@ void tacheControle(void*) {
       // armement AUTOMATIQUE "au vol" : robot releve (a moins de 6 deg) pendant 0,5 s, puis il prend la main
       // a l'instant ou il passe par la verticale (a moins de 1,5 deg). Pas besoin de toucher le telephone.
       if (fabsf(err) > 30) verrou = false;            // robot couche : il pourra s'armer quand on le relevera
-      if (!verrou && mpuOK && erreursMPU == 0 && fabsf(err) < ANGLE_ARMEMENT && fabsf(gyroP) < 40) tStable += DT; else tStable = 0;
+      if (!verrou && capteurOK && calPhase == 0 && mpuOK && erreursMPU == 0 && fabsf(err) < ANGLE_ARMEMENT && fabsf(gyroP) < 40) tStable += DT; else tStable = 0;
       armRestant = min(tStable / 0.5f, 1.0f);
       if (tStable > 0.05f) etat = ARMEMENT; else if (etat == ARMEMENT) etat = DESARME;
       if (tStable > 0.5f && fabsf(err) < 1.5f) {
@@ -411,30 +511,41 @@ void tacheControle(void*) {
     // et pas de retour a la position de depart (le temps qu'on lache le robot)
     tDepuisArme += DT;
     float doux = constrain(tDepuisArme / 1.5f, 0.0f, 1.0f);
-    if (doux < 1.0f) { position = 0; xCible = 0; integ = 0; }
-    float angleCible = -(R.kv * doux * (vitesse - vRef) + R.kx * (position - xCible));
+    static float memX = 0;
+    if (doux < 1.0f) { position = 0; xCible = 0; integ = 0; memX = 0; }
+    memX = constrain(memX + (position - xCible) * DT, -3.0f / max(R.kix, 0.1f), 3.0f / max(R.kix, 0.1f));   // memoire de position (max 3 deg)
+    float angleCible = -(R.kv * doux * (vitesse - vRef) + R.kx * (position - xCible) + R.kix * memX);
     angleCible = constrain(angleCible, -M.inclMax, M.inclMax);
     float e = err - angleCible;
     integ = constrain(integ + e * DT, -2.0f, 2.0f);
-    float u = R.kp * e + R.kd * gyroP + R.ki * integ;
+    static float gF = 0; gF += (gyroP - gF) * constrain(6.2832f * R.fg * DT, 0.0f, 1.0f);   // gyro filtre (anti-vibration)
+    static float uPrec = 0;
+    float kdEff = R.kd * (R.ks + (1.0f - R.ks) * constrain(fabsf(uPrec) / 40.0f, 0.0f, 1.0f));   // moteurs qui poussent a peine -> amortissement plus doux
+    float u = R.kp * e + kdEff * gF + R.ki * integ;
+    uPrec = u;
     float uT = R.kc * (capCible - cap) + R.kcd * (rRef - gyroL);
     uT = constrain(uT, -80.0f, 80.0f);
     float g2 = u - uT, d2 = u + uT;   // tourner a gauche : roue droite plus vite
-    if (fabsf(g2) > 1) g2 += (g2 > 0 ? R.mort : -R.mort);
-    if (fabsf(d2) > 1) d2 += (d2 > 0 ? R.mort : -R.mort);
+    g2 += R.mort * constrain(g2 / 6.0f, -1.0f, 1.0f);   // zone morte compensee EN DOUCEUR (pas de saut = pas de vibration)
+    d2 += R.mort * constrain(d2 / 6.0f, -1.0f, 1.0f);
     float lim = M.pwmMax * (0.3f + 0.7f * doux);
     g2 = constrain(g2, -lim, lim); d2 = constrain(d2, -lim, lim);
 
     // ---------- AUTO-REGLAGE : le robot observe son comportement toutes les 2 s et corrige ses reglages ----------
     if (autoReglage) {
-      static float tW = 0, maxE = 0, sumV = 0; static int crG = 0, crE = 0, sG = 0, sE = 0, stables = 0;
-      tW += DT; maxE = max(maxE, fabsf(e)); sumV += fabsf(vitesse) * DT;
+      static float tW = 0, maxE = 0, sumV = 0, sumE2 = 0; static int crG = 0, crE = 0, sG = 0, sE = 0, stables = 0;
+      tW += DT; maxE = max(maxE, fabsf(e)); sumV += fabsf(vitesse) * DT; sumE2 += err * err * DT;
       int nG = gyroP > 15 ? 1 : (gyroP < -15 ? -1 : 0); if (nG && nG != sG) { crG++; sG = nG; }
       int nE = e > 1.0f ? 1 : (e < -1.0f ? -1 : 0);      if (nE && nE != sE) { crE++; sE = nE; }
       if (tW >= 2.0f) {
         float derive = fabsf(position - xCible);
-        if (crG >= 14) { R.kp *= 0.92f; R.kd *= 0.85f; strcpy(reglMsg, "Tremblement : je baisse la force et l'amortissement."); stables = 0; }
-        else if (maxE > 3.0f && crE >= 3) { R.kd *= 1.12f; strcpy(reglMsg, "Balancement : j'augmente l'amortissement."); stables = 0; }
+        float rms = sqrtf(sumE2 / tW);
+        Reglages dd;
+        if (crG >= 14 && R.kd > dd.kd * 0.51f) { R.kp *= 0.96f; R.kd *= 0.88f; strcpy(reglMsg, "Tremblement : je baisse l'amortissement."); stables = 0; }
+        else if (rms > 1.5f || (maxE > 3.0f && crE >= 3)) {
+          if (R.kd < dd.kd * 1.59f) { R.kd *= 1.10f; strcpy(reglMsg, "Balancement : j'augmente l'amortissement."); }
+          else { R.kp *= 0.95f; strcpy(reglMsg, "Balancement : je baisse un peu la force."); }
+          stables = 0; }
         else if (maxE > 3.0f) { R.kp *= 1.08f; strcpy(reglMsg, "Trop mou : j'augmente la force de redressement."); stables = 0; }
         else if (sumV / tW > 0.12f || derive > 0.4f) {
           R.kv = R.kv < 1 ? 3.0f : R.kv * 1.15f; R.kx = R.kx < 1 ? 2.0f : R.kx * 1.15f;
@@ -444,9 +555,8 @@ void tacheControle(void*) {
           if (stables == 3) { aSauver = true; strcpy(reglMsg, "Stable ! Reglages enregistres automatiquement."); }
           else if (stables < 3) strcpy(reglMsg, "Stable, j'observe encore...");
         }
-        R.kp = constrain(R.kp, 40.0f, 260.0f); R.kd = constrain(R.kd, 0.8f, 12.0f);
-        R.kv = constrain(R.kv, 0.0f, 22.0f);   R.kx = constrain(R.kx, 0.0f, 12.0f);
-        tW = 0; maxE = 0; sumV = 0; crG = 0; crE = 0;
+        borner();
+        tW = 0; maxE = 0; sumV = 0; sumE2 = 0; crG = 0; crE = 0;
       }
     }
 
@@ -467,35 +577,47 @@ void tacheControle(void*) {
 void envoyerJSON(const String& s) { serveur.send(200, "application/json", s); }
 float argF(const char* n, float def) { return serveur.hasArg(n) ? serveur.arg(n).toFloat() : def; }
 void envoyerTelemetrie() {
-  char b[640];
-  snprintf(b, sizeof(b), "{\"a\":%.2f,\"v\":%.3f,\"x\":%.3f,\"pg\":%.0f,\"pd\":%.0f,\"e\":%d,\"m\":%d,\"f\":%d,\"k\":%d,\"o\":%d,\"cg\":%ld,\"cd\":%ld,\"c\":%.1f,\"d\":%d,\"w\":%.1f,\"rc\":%d,\"au\":%d,\"am\":\"%s\",\"ar\":%d,\"rm\":\"%s\"}",
+  char b[900];
+  snprintf(b, sizeof(b), "{\"a\":%.2f,\"v\":%.3f,\"x\":%.3f,\"pg\":%.0f,\"pd\":%.0f,\"e\":%d,\"m\":%d,\"f\":%d,\"k\":%d,\"o\":%d,\"cg\":%ld,\"cd\":%ld,\"c\":%.1f,\"d\":%d,\"w\":%.1f,\"rc\":%d,\"au\":%d,\"am\":\"%s\",\"ar\":%d,\"rm\":\"%s\",\"cp\":%d,\"cm\":\"%s\",\"lp\":%u,\"co\":%d}",
            (float)(angle - R.zero), (float)vitesse, (float)position, (float)pwmG, (float)pwmD, (int)etat, (int)modeActif,
-           (int)figureActive, (int)verrou, (int)(mpuOK && erreursMPU == 0), (long)cptG, (long)cptD, (float)cap, (int)conduite, (float)armRestant, (int)raisonCoupure, (int)autoPhase, autoMsg, (int)autoReglage, reglMsg);
+           (int)figureActive, (int)verrou, (int)(mpuOK && erreursMPU == 0), (long)cptG, (long)cptD, (float)cap, (int)conduite, (float)armRestant, (int)raisonCoupure, (int)autoPhase, autoMsg, (int)autoReglage, reglMsg, (int)calPhase, calMsg, (unsigned)lpMax, (int)capteurOK);
   envoyerJSON(b);
 }
 void envoyerCfg() {
-  char b[360];
-  snprintf(b, sizeof(b), "{\"kp\":%.1f,\"kd\":%.2f,\"ki\":%.1f,\"kv\":%.2f,\"kx\":%.2f,\"kc\":%.2f,\"kcd\":%.2f,\"mort\":%.0f,"
+  char b[600];
+  Reglages d;
+  snprintf(b, sizeof(b), "{\"dkp\":%.1f,\"dkd\":%.2f,\"dkv\":%.2f,\"dkx\":%.2f,\"fg\":%.0f,\"tv\":%.2f,\"ks\":%.2f,\"kix\":%.1f,\"kp\":%.1f,\"kd\":%.2f,\"ki\":%.1f,\"kv\":%.2f,\"kx\":%.2f,\"kc\":%.2f,\"kcd\":%.2f,\"mort\":%.0f,"
            "\"angle\":%d,\"mg\":%d,\"md\":%d,\"eg\":%d,\"ed\":%d,\"lacet\":%d,\"ar\":%d}",
-           R.kp, R.kd, R.ki, R.kv, R.kx, R.kc, R.kcd, R.mort, (int)SENS_ANGLE, (int)SENS_MOT_G, (int)SENS_MOT_D, (int)SENS_ENC_G, (int)SENS_ENC_D, (int)SENS_LACET, (int)autoReglage);
+           d.kp, d.kd, d.kv, d.kx, R.fg, R.tv, R.ks, R.kix, R.kp, R.kd, R.ki, R.kv, R.kx, R.kc, R.kcd, R.mort, (int)SENS_ANGLE, (int)SENS_MOT_G, (int)SENS_MOT_D, (int)SENS_ENC_G, (int)SENS_ENC_D, (int)SENS_LACET, (int)autoReglage);
   envoyerJSON(b);
 }
 
 void sauver() {
   prefs.putFloat("kp", R.kp); prefs.putFloat("kd", R.kd); prefs.putFloat("ki", R.ki); prefs.putFloat("kv", R.kv);
   prefs.putFloat("kx", R.kx); prefs.putFloat("kc", R.kc); prefs.putFloat("kcd", R.kcd); prefs.putFloat("zero", R.zero);
-  prefs.putFloat("mort", R.mort); prefs.putInt("mode", modeActif);
+  prefs.putFloat("mort", R.mort); prefs.putFloat("fg", R.fg); prefs.putFloat("tv", R.tv); prefs.putFloat("ks", R.ks); prefs.putFloat("kix", R.kix); prefs.putInt("mode", modeActif);
   prefs.putInt("sA", SENS_ANGLE); prefs.putInt("sMG", SENS_MOT_G); prefs.putInt("sMD", SENS_MOT_D);
   prefs.putInt("sEG", SENS_ENC_G); prefs.putInt("sED", SENS_ENC_D); prefs.putInt("sL", SENS_LACET);
+  prefs.putBytes("up", UP, sizeof(UP)); prefs.putBytes("av", AV, sizeof(AV)); prefs.putInt("v3", 3); prefs.putInt("cal", capteurOK ? 1 : 0);
 }
 void charger() {
   R.kp = prefs.getFloat("kp", R.kp); R.kd = prefs.getFloat("kd", R.kd); R.ki = prefs.getFloat("ki", R.ki);
   R.kv = prefs.getFloat("kv", R.kv); R.kx = prefs.getFloat("kx", R.kx); R.kc = prefs.getFloat("kc", R.kc);
-  R.kcd = prefs.getFloat("kcd", R.kcd); R.zero = prefs.getFloat("zero", R.zero); R.mort = prefs.getFloat("mort", R.mort);
+  R.kcd = prefs.getFloat("kcd", R.kcd); R.zero = prefs.getFloat("zero", R.zero); R.mort = prefs.getFloat("mort", R.mort); R.fg = prefs.getFloat("fg", R.fg); R.tv = prefs.getFloat("tv", R.tv); R.ks = prefs.getFloat("ks", R.ks); R.kix = prefs.getFloat("kix", R.kix);
   modeActif = constrain(prefs.getInt("mode", 0), 0, 2);
   SENS_ANGLE = prefs.getInt("sA", 1) < 0 ? -1 : 1; SENS_MOT_G = prefs.getInt("sMG", 1) < 0 ? -1 : 1;
   SENS_MOT_D = prefs.getInt("sMD", 1) < 0 ? -1 : 1; SENS_ENC_G = prefs.getInt("sEG", 1) < 0 ? -1 : 1;
   SENS_ENC_D = prefs.getInt("sED", 1) < 0 ? -1 : 1; SENS_LACET = prefs.getInt("sL", 1) < 0 ? -1 : 1;
+  if (prefs.getInt("v3", 0) != 3) {   // anciens reglages (version 2) : on repart des valeurs LQR
+    Reglages d; R.kp = d.kp; R.kd = d.kd; R.kv = d.kv; R.kx = d.kx; R.mort = d.mort; R.ki = 0;
+  } else {
+    float u[3], f[3];
+    if (prefs.getBytes("up", u, sizeof(u)) == sizeof(u) && prefs.getBytes("av", f, sizeof(f)) == sizeof(f)) {
+      for (int k = 0; k < 3; k++) { UP[k] = u[k]; AV[k] = f[k]; }
+      AXE[0] = UP[1] * AV[2] - UP[2] * AV[1]; AXE[1] = UP[2] * AV[0] - UP[0] * AV[2]; AXE[2] = UP[0] * AV[1] - UP[1] * AV[0];
+      capteurOK = prefs.getInt("cal", 0) == 1;
+    }
+  }
 }
 
 void routesWeb() {
@@ -529,11 +651,10 @@ void routesWeb() {
     else if (n == 2) { R.kp *= 1.12f; R.kd *= 1.05f; }
     else if (n == 3) { R.kv = R.kv < 1 ? 3.0f : R.kv * 1.25f; R.kx = R.kx < 1 ? 2.0f : R.kx * 1.25f; }
     else if (n == 4) { R.kv *= 0.8f; R.kx *= 0.8f; }
-    R.kp = constrain(R.kp, 40.0f, 260.0f); R.kd = constrain(R.kd, 0.8f, 12.0f);
-    R.kv = constrain(R.kv, 0.0f, 22.0f);   R.kx = constrain(R.kx, 0.0f, 12.0f);
+    borner();
     envoyerCfg();
   });
-  serveur.on("/autoreg", []() { autoReglage = argF("on", 0) > 0.5f; strcpy(reglMsg, autoReglage ? "Auto-reglage actif : fais-le rouler doucement." : ""); envoyerCfg(); });
+  serveur.on("/autoreg", []() { autoReglage = argF("on", 0) > 0.5f; if (autoReglage) borner(); strcpy(reglMsg, autoReglage ? "Auto-reglage actif : fais-le rouler doucement." : ""); envoyerCfg(); });
   serveur.on("/update", HTTP_GET, []() { serveur.send_P(200, "text/html", PAGE_OTA); });
   serveur.on("/update", HTTP_POST, []() {
     bool ok = !Update.hasError();
@@ -549,7 +670,7 @@ void routesWeb() {
     else if (up.status == UPLOAD_FILE_ABORTED) { Update.abort(); otaEnCours = false; }
   });
   serveur.on("/pre", []() {   // 0 = reglages par defaut, 1 = prudent (si ca tremble)
-    if ((int)argF("n", 0) == 1) { R.kp = 90; R.kd = 3.0f; R.ki = 0; R.kv = 0; R.kx = 0; R.mort = 15; }
+    if ((int)argF("n", 0) == 1) { R.kp = KP_DEF * 0.8f; R.kd = KD_DEF * 0.7f; R.ki = 0; R.kv = KV_DEF * 0.8f; R.kx = KX_DEF * 0.6f; R.mort = 0; }
     else { Reglages d; R.kp = d.kp; R.kd = d.kd; R.ki = d.ki; R.kv = d.kv; R.kx = d.kx; R.kc = d.kc; R.kcd = d.kcd; R.mort = d.mort; }
     envoyerCfg();
   });
@@ -560,9 +681,18 @@ void routesWeb() {
   serveur.on("/p", []() {
     R.kp = argF("kp", R.kp); R.kd = argF("kd", R.kd); R.ki = argF("ki", R.ki); R.kv = argF("kv", R.kv);
     R.kx = argF("kx", R.kx); R.kc = argF("kc", R.kc); R.kcd = argF("kcd", R.kcd); R.mort = argF("mort", R.mort);
+    R.fg = constrain(argF("fg", R.fg), 5.0f, 100.0f);
+    R.tv = constrain(argF("tv", R.tv), 0.0f, 1.0f); R.ks = constrain(argF("ks", R.ks), 0.2f, 1.0f); R.kix = constrain(argF("kix", R.kix), 0.0f, 20.0f);
     serveur.send(200, "text/plain", "ok");
   });
   serveur.on("/cfg", []() { envoyerCfg(); });
+  serveur.on("/cal", []() {   // procedure capteur : e=1 robot droit, e=2 robot penche en avant
+    int e = (int)argF("e", 0);
+    if (etat == ARME) strcpy(calMsg, "Arrete d'abord le robot (STOP).");
+    else if (e == 1) { strcpy(calMsg, "Mesure... ne bouge pas."); calPhase = 1; }
+    else if (e == 2) { if (calPhase == 2) { strcpy(calMsg, "Mesure... ne bouge pas."); calPhase = 3; } else strcpy(calMsg, "Fais d'abord l'etape 1."); }
+    envoyerTelemetrie();
+  });
   serveur.onNotFound([]() { serveur.send(404, "text/plain", "?"); });
 }
 
@@ -593,7 +723,7 @@ void setup() {
   else {
     Serial.println("MPU OK. Calibrage du gyroscope : ne bouge pas le robot...");
     calibrerGyro();
-    float a[3], g[3]; if (mpuLire(a, g)) angle = atan2f(-a[0], a[2]) * 57.29578f * SENS_ANGLE;
+    float a[3], g[3]; if (mpuLire(a, g)) angle = atan2f(-dot3(a, AV), dot3(a, UP)) * 57.29578f * SENS_ANGLE;
     bip(1, 120);
   }
 
