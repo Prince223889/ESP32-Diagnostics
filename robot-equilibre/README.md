@@ -7,8 +7,8 @@ GitHub compile automatiquement à chaque modification (onglet **Actions**).
 Les fichiers prêts à flasher sont dans la release **robot-equilibre** :
 `1-test-robot-equilibre-0x0.bin` et `2-robot-equilibre-0x0.bin`, à flasher à l'adresse **0x0**.
 
-## Version 3 (LQR, 500 Hz)
-- Commande LQR calculée sur un modèle du robot, 500 décisions par seconde.
+## Version 4 (LQR, 1000 Hz)
+- Commande LQR calculée sur un modèle du robot, 1000 décisions par seconde.
 - MPU monté dans n'importe quel sens : page web → « Mise en route » (étape 1 robot droit, étape 2 penché en avant, étape 3 sens des roues).
 - Anti-vibration contre le jeu des réducteurs (zone morte douce, filtre gyro, amortissement plus doux à faible puissance).
 - Mise à jour par Wi-Fi : http://192.168.4.1/update avec `3-robot-equilibre-OTA-wifi.bin`.
