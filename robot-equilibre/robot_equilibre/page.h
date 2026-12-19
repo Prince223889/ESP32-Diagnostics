@@ -95,7 +95,7 @@ const MODES=["Normal","Douceur (verre)","Sport"];
 const FIGS=["Tour 360°","Aller-retour","Carré","Danse","Slalom","Cercle","Huit","Toupie","Salut","Zigzag","Patrouille","Démo"];
 const SENS=[["mg","Moteur G"],["md","Moteur D"],["eg","Encodeur G"],["ed","Encodeur D"],["lacet","Rotation"]];
 const P=[["kp","Kp angle",0,200,1],["kd","Kd angle",0,8,0.05],["ki","Ki angle",0,200,1],["kv","Kv vitesse",0,45,0.5],["kx","Kx position",0,35,0.5],["kix","Mémoire position",0,20,0.5],["kc","Kc cap",0,10,0.1],["kcd","Kcd cap",0,3,0.05],["mort","Zone morte (démarrage moteur)",0,40,1],["fg","Filtre anti-vibration (Hz)",5,100,1],["tv","Fusion vitesse gyro/encodeurs (s)",0,1,0.01],["ks","Amortissement doux à faible puissance",0.2,1,0.05]];
-const CUT=["","Coupé : il est tombé (plus de 55°)","Coupé : emballement (roues en l'air ? un sens inversé ?)","Coupé : capteur MPU perdu","Arrêté avec STOP","Coupé : il tournait sur lui-même → un moteur est à l'envers : fais l'étape 3 (Mise en route)","Un encodeur comptait à l'envers : CORRIGÉ et enregistré tout seul. Relance-le."];
+const CUT=["","Coupé : il est tombé (plus de 65°)","Coupé : emballement (roues en l'air ? un sens inversé ?)","Coupé : capteur MPU perdu","Arrêté avec STOP","Coupé : il tournait sur lui-même → un moteur est à l'envers : fais l'étape 3 (Mise en route)","Un encodeur comptait à l'envers : CORRIGÉ et enregistré tout seul. Relance-le.","Les moteurs poussaient dans le mauvais sens : CORRIGÉ et enregistré tout seul. Relance-le."];
 $("modes").innerHTML=MODES.map((m,i)=>`<button data-m="${i}">${m}</button>`).join("");
 $("figs").innerHTML=FIGS.map((m,i)=>`<button data-f="${i}">${m}</button>`).join("");
 $("sens").innerHTML=SENS.map(s=>`<button data-s="${s[0]}">${s[1]} <span id="s_${s[0]}"></span></button>`).join("");
@@ -158,6 +158,7 @@ function maj(t){T=t;
  if(t.d===1){txt="Mode ROUES : le joystick pilote les roues";col="#1f5fbf";}
  else if(!t.o){txt="MPU absent : vérifie SDA 21 / SCL 22";col="#d63a3a";}
  if(maj.co===undefined){maj.co=t.co;$("mer").open=!t.co;}
+ if(t.em){const w=(t.em&1?"GAUCHE (GPIO 32/33) ":"")+(t.em&2?"DROIT (GPIO 25/26) ":"");$("msg").textContent="⚠ Encodeur "+w+"ne compte rien : vérifie ses fils (rouge 3V3, noir GND, signaux sur les bons GPIO). Le robot utilise l'autre encodeur en attendant.";}
  else if(!t.co){txt="Fais d'abord la MISE EN ROUTE (étapes 1 et 2)";col="#c99d00";}
  else if(t.au>=0){txt="Auto-calibrage en cours...";col="#c99d00";}
  else if(t.e===2){txt="Armé : en équilibre";col="#2f9e5b";}
