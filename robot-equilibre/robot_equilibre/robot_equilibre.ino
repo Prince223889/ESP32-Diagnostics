@@ -56,7 +56,7 @@ const float DT         = 0.001f;         // boucle a 1000 Hz (1000 decisions par
 const int   PERIODE_MS = 1;
 const float ALPHA      = 1.0f - DT / 0.4f; // filtre complementaire (gyro + accelerometre)
 const int   PWM_FREQ   = 20000, PWM_BITS = 8;
-const float ANGLE_COUPURE = 40.0f;       // degres
+const float ANGLE_COUPURE = 55.0f;       // degres : les roues travaillent jusqu'a 55 deg pour essayer de le rattraper
 const float ANGLE_ARMEMENT = 6.0f;       // degres : le robot s'arme tout seul s'il est tenu a moins de 6 deg du zero pendant 1 s
 
 const char* WIFI_NOM = "Robot-Equilibre";
@@ -107,8 +107,8 @@ void borner() {
 struct Mode { const char* nom; float vmax, tau, rmax, inclMax, pwmMax; };
 // vmax m/s, tau = douceur des accelerations (s), rmax deg/s, inclinaison max (deg), PWM max
 Mode MODES[3] = {
-  {"Normal",  0.45f, 0.35f, 150.0f, 7.0f, 230.0f},
-  {"Douceur", 0.15f, 1.10f,  35.0f, 2.5f, 230.0f},   // verre d'eau
+  {"Normal",  0.45f, 0.35f, 150.0f, 7.0f, 255.0f},
+  {"Douceur", 0.15f, 1.10f,  35.0f, 2.5f, 255.0f},   // verre d'eau
   {"Sport",   0.60f, 0.35f, 200.0f, 7.5f, 255.0f},
 };
 volatile int modeActif = 0;
@@ -135,7 +135,13 @@ volatile bool autoReglage = false;       // le robot ajuste lui-meme Kp, Kd, Kv,
 char reglMsg[90] = "";
 volatile bool otaEnCours = false;        // mise a jour Wi-Fi en cours : moteurs coupes
 volatile int conduite = 0;               // 0 = EQUILIBRE, 1 = ROUES (sur support)
-volatile int raisonCoupure = 0;          // 0 rien, 1 chute > 40 deg, 2 emballement, 3 MPU perdu, 4 STOP
+volatile int raisonCoupure = 0;          // 0 rien, 1 chute > 55 deg, 2 emballement, 3 MPU perdu, 4 STOP, 5 toupie, 6 encodeur inverse (corrige)
+// ---------- JOURNAL du dernier essai (100 mesures par seconde, 10 s) : a telecharger depuis la page ----------
+struct Ligne { uint16_t t; int16_t a, g, c, u, v, x, pg, pd; int16_t cg, cd; uint8_t e; };
+const int NJ = 1000;
+Ligne journal[NJ]; volatile int jN = 0, jDebut = 0;
+float jAC = 0, jU = 0, jVG = 0, jVD = 0;   // derniere consigne d'angle et commande (pour le journal)
+void journaliser(float angleCibleJ, float uJ);
 volatile int autoPhase = -1;             // auto-calibrage des sens (-1 = inactif)
 char autoMsg[110] = "";
 volatile bool aSauver = false;           // demande d'enregistrement (fait dans loop)
@@ -277,6 +283,11 @@ void tacheControle(void*) {
   for (;;) {
     vTaskDelayUntil(&prochain, pdMS_TO_TICKS(PERIODE_MS));
     { uint32_t mu = micros(); uint32_t d = mu - tPrec; tPrec = mu; if (d > lpLocal) lpLocal = d; if (millis() - tSec >= 1000) { tSec = millis(); lpMax = lpLocal; lpLocal = 0; } }
+    { static int jk = 0; static uint32_t tFin = 0; static bool etaitA = false;   // journal : pendant l'essai + 1 s apres
+      if (etaitA && etat != ARME) tFin = millis();
+      if (!etaitA && etat == ARME) { jN = 0; jDebut = 0; jk = 1000; }   // nouvel essai : le journal repart de zero
+      etaitA = (etat == ARME);
+      if (++jk >= (int)(0.01f / DT)) { jk = 0; if (etat == ARME || millis() - tFin < 1000) journaliser(jAC, jU); } }
     if (otaEnCours) { moteursStop(); etat = DESARME; continue; }
     const Mode& M = MODES[modeActif];
 
@@ -338,7 +349,7 @@ void tacheControle(void*) {
     float nvG = (cG - histG[iv]) * M_PAR_IMP / (NV * DT), nvD = (cD - histD[iv]) * M_PAR_IMP / (NV * DT);
     float rotCorps = (angle - angH[iv]) * 0.0174533f / (NV * DT);    // les encodeurs mesurent la roue PAR RAPPORT au corps
     histG[iv] = cG; histD[iv] = cD; angH[iv] = angle; iv = (iv + 1) % NV;
-    vG += 0.15f * (nvG - vG); vD += 0.15f * (nvD - vD);
+    vG += 0.15f * (nvG - vG); vD += 0.15f * (nvD - vD); jVG = vG; jVD = vD;
     float vEnc = (vG + vD) * 0.5f + ROUE_M * 0.5f * rotCorps;     // vitesse au sol selon les encodeurs (lente, en retard)
     // ---------- vitesse FUSIONNEE (astuce anti-jeu) : rapide = gyroscope + physique, lente = encodeurs ----------
     {
@@ -525,12 +536,13 @@ void tacheControle(void*) {
       R.zero = constrain(R.zero + 0.4f * angleCible * DT, zeroCalib - 20.0f, zeroCalib + 20.0f);
     }
     float e = err - angleCible;
+    jAC = angleCible;
     integ = constrain(integ + e * DT, -2.0f, 2.0f);
     static float gF = 0; gF += (gyroP - gF) * constrain(6.2832f * R.fg * DT, 0.0f, 1.0f);   // gyro filtre (anti-vibration)
     static float uPrec = 0;
     float kdEff = R.kd * (R.ks + (1.0f - R.ks) * constrain(fabsf(uPrec) / 40.0f, 0.0f, 1.0f));   // moteurs qui poussent a peine -> amortissement plus doux
     float u = R.kp * e + kdEff * gF + R.ki * integ;
-    uPrec = u;
+    uPrec = u; jU = u;
     float uT = R.kc * (capCible - cap) + R.kcd * (rRef - gyroL);
     uT = constrain(uT, -80.0f, 80.0f);
     float g2 = u - uT, d2 = u + uT;   // tourner a gauche : roue droite plus vite
@@ -575,13 +587,34 @@ void tacheControle(void*) {
       if (tToupie > 0.5f) { tToupie = 0; etat = DESARME; verrou = true; moteursStop(); bipsADonner = 4; fIdx = -1; figureActive = -1; raisonCoupure = 5; continue; } }
     // securite emballement (ex. roues en l'air) : pleine puissance > 1 s ou vitesse folle -> coupure
     if (doux >= 1.0f && fabsf(u) >= M.pwmMax * 0.97f) satT += DT; else satT = 0;
-    if (satT > 1.5f || fabsf(vitesse) > M.vmax + 1.0f) {
+    // verification automatique des ENCODEURS : quand on pousse fort une roue en avant, son encodeur doit compter en avant
+    { static int okG = 0, badG = 0, okD = 0, badD = 0; static float tPrec = 0;
+      if (tDepuisArme < tPrec) { okG = badG = okD = badD = 0; } tPrec = tDepuisArme;
+      if (fabsf(pwmG) > 90 && fabsf(vG) > 0.05f) { if ((pwmG > 0) == (vG > 0)) okG++; else badG++; }
+      if (fabsf(pwmD) > 90 && fabsf(vD) > 0.05f) { if ((pwmD > 0) == (vD > 0)) okD++; else badD++; }
+      int fl = 0;
+      if (okG + badG >= 250 && badG > 6 * okG) { SENS_ENC_G = -SENS_ENC_G; fl = 1; }
+      if (okD + badD >= 250 && badD > 6 * okD) { SENS_ENC_D = -SENS_ENC_D; fl = 1; }
+      if (okG + badG >= 250) okG = badG = 0;
+      if (okD + badD >= 250) okD = badD = 0;
+      if (fl) { etat = DESARME; verrou = true; moteursStop(); bipsADonner = 3; fIdx = -1; figureActive = -1; raisonCoupure = 6; aSauver = true; continue; }
+    }
+    if (satT > 2.5f || fabsf(vitesse) > M.vmax + 1.0f) {
       etat = DESARME; verrou = true; moteursStop(); bipsADonner = 4; satT = 0; fIdx = -1; figureActive = -1; raisonCoupure = 2;
       continue;
     }
     moteur(0, g2); moteur(1, d2);
     pwmG = g2; pwmD = d2;
   }
+}
+void journaliser(float angleCibleJ, float uJ) {   // appele 100 fois par seconde par la tache de controle
+  static uint32_t t0 = 0;
+  if (jN == 0) t0 = millis();
+  Ligne& L = journal[(jDebut + jN) % NJ];
+  L.t = (uint16_t)(millis() - t0); L.a = (int16_t)((angle - R.zero) * 100); L.g = (int16_t)(gyroP * 10); L.c = (int16_t)(angleCibleJ * 100);
+  L.u = (int16_t)uJ; L.v = (int16_t)(vitesse * 1000); L.x = (int16_t)(position * 1000); L.pg = (int16_t)pwmG; L.pd = (int16_t)pwmD;
+  L.cg = (int16_t)(jVG * 1000); L.cd = (int16_t)(jVD * 1000); L.e = (uint8_t)(etat * 10 + raisonCoupure);
+  if (jN < NJ) jN++; else jDebut = (jDebut + 1) % NJ;
 }
 
 // ======================= PAGE WEB =======================
@@ -697,6 +730,18 @@ void routesWeb() {
   });
   serveur.on("/cond", []() { int n = constrain((int)argF("n", 0), 0, 1); if (n != conduite) { demandeStop = true; conduite = n; } serveur.send(200, "text/plain", "ok"); });
   serveur.on("/s", []() { demandeStop = true; serveur.send(200, "text/plain", "ok"); });
+  serveur.on("/log", []() {   // journal du dernier essai en CSV (a ouvrir dans un tableur ou a envoyer a Claude)
+    String out; out.reserve(64 * jN + 200);
+    out += "t_ms,angle_deg,gyro_dps,consigne_deg,commande,vitesse_mps,position_m,pwmG,pwmD,vG_mps,vD_mps,etat_raison\n";
+    int n = jN, d = jDebut;
+    for (int i = 0; i < n; i++) {
+      const Ligne& L = journal[(d + i) % NJ]; char b[96];
+      snprintf(b, sizeof(b), "%u,%.2f,%.1f,%.2f,%d,%.3f,%.3f,%d,%d,%.3f,%.3f,%d\n", L.t, L.a / 100.0f, L.g / 10.0f, L.c / 100.0f, L.u, L.v / 1000.0f, L.x / 1000.0f, L.pg, L.pd, L.cg / 1000.0f, L.cd / 1000.0f, L.e);
+      out += b;
+    }
+    serveur.sendHeader("Content-Disposition", "attachment; filename=journal-robot.csv");
+    serveur.send(200, "text/csv", out);
+  });
   serveur.on("/zero", []() { demandeZero = true; serveur.send(200, "text/plain", "ok"); });
   serveur.on("/save", []() { sauver(); bipsADonner = 1; serveur.send(200, "text/plain", "ok"); });
   serveur.on("/p", []() {
