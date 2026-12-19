@@ -42,7 +42,7 @@ const int PIN_BUZZ = 2;
 // ======================= SENS (modifiables depuis la page, sauvegardes) =======================
 volatile int SENS_ANGLE = 1;   // l'angle doit etre POSITIF quand le robot penche en AVANT
 volatile int SENS_MOT_G = 1;   // PWM positif = roue gauche vers l'AVANT
-volatile int SENS_MOT_D = 1;   // PWM positif = roue droite vers l'AVANT
+volatile int SENS_MOT_D = -1;  // PWM positif = roue droite vers l'AVANT (inverse sur le robot d'Aboubacar)
 volatile int SENS_ENC_G = 1;   // le compteur gauche doit MONTER quand la roue va en AVANT
 volatile int SENS_ENC_D = 1;   // le compteur droit doit MONTER quand la roue va en AVANT
 volatile int SENS_LACET = 1;   // tourner a GAUCHE doit donner une vitesse de rotation POSITIVE
@@ -150,7 +150,8 @@ float biaisGx = 0, biaisGy = 0, biaisGz = 0;
 float UP[3] = {0, 0, 1};    // le "haut" du robot
 float AV[3] = {1, 0, 0};    // l'"avant" du robot
 float AXE[3] = {0, 1, 0};   // axe des roues (= UP x AV) : rotation de tangage
-volatile bool capteurOK = false;   // la procedure capteur a ete faite (sinon : pas d'armement)
+volatile bool capteurOK = false;
+float zeroCalib = 0;   // zero mesure par la procedure capteur (l'apprentissage reste a +-20 deg de lui)   // la procedure capteur a ete faite (sinon : pas d'armement)
 volatile int calPhase = 0;  // 0 rien, 1 mesure "droit", 3 mesure "penche en avant"
 char calMsg[120] = "";
 volatile uint32_t lpMax = 0;   // plus long tour de boucle (us) sur la derniere seconde
@@ -320,7 +321,7 @@ void tacheControle(void*) {
               if (incl < 12 || incl > 75) { snprintf(calMsg, sizeof(calMsg), "ECHEC : penche de %.0f degres seulement. Penche-le plus (environ 30 degres) et recommence l'etape 2.", incl); calPhase = 2; cN = 0; for (int k = 0; k < 3; k++) { cAcc[k] = 0; cGyr[k] = 0; } cDev = 0; continue; }
               for (int k = 0; k < 3; k++) AV[k] = -p[k] / np;
               AXE[0] = UP[1] * AV[2] - UP[2] * AV[1]; AXE[1] = UP[2] * AV[0] - UP[0] * AV[2]; AXE[2] = UP[0] * AV[1] - UP[1] * AV[0];
-              SENS_ANGLE = 1; R.zero = 0; angle = atan2f(-dot3(a, AV), dot3(a, UP)) * 57.29578f;
+              SENS_ANGLE = 1; R.zero = 0; zeroCalib = 0; angle = atan2f(-dot3(a, AV), dot3(a, UP)) * 57.29578f;
               verrou = true; aSauver = true; capteurOK = true;
               snprintf(calMsg, sizeof(calMsg), "CAPTEUR REGLE et enregistre (penche de %.0f deg). Le zero = la position de l'etape 1.", incl);
             }
@@ -361,7 +362,9 @@ void tacheControle(void*) {
       etat = DESARME; verrou = true; armRestant = 0; tStable = 0; moteursStop(); raisonCoupure = 4;
       if (autoPhase >= 0) { autoPhase = -1; strcpy(autoMsg, "Auto-calibrage annule."); }
     }
-    if (demandeZero) { demandeZero = false; if (etat != ARME) { R.zero = angle; verrou = true; tStable = 0; } }   // pas d'armement juste apres
+    if (demandeZero) { demandeZero = false; if (etat != ARME) { R.zero = angle; zeroCalib = angle; verrou = true; tStable = 0; aSauver = true; } }
+    { static float zSauve = 0; static bool init = false; if (!init) { init = true; zSauve = R.zero; }
+      if (etat != ARME && fabsf(R.zero - zSauve) > 0.3f) { zSauve = R.zero; aSauver = true; } }   // zero appris -> enregistre   // pas d'armement juste apres
     if (demandeArmer) { demandeArmer = false; verrou = false; }
     if (direct && etat != DESARME) { etat = DESARME; armRestant = 0; moteursStop(); }   // mode ROUES : jamais arme
 
@@ -516,6 +519,11 @@ void tacheControle(void*) {
     memX = constrain(memX + (position - xCible) * DT, -3.0f / max(R.kix, 0.1f), 3.0f / max(R.kix, 0.1f));   // memoire de position (max 3 deg)
     float angleCible = -(R.kv * doux * (vitesse - vRef) + R.kx * (position - xCible) + R.kix * memX);
     angleCible = constrain(angleCible, -M.inclMax, M.inclMax);
+    // ---------- APPRENTISSAGE DU ZERO : le robot trouve tout seul son vrai point d'equilibre ----------
+    // s'il doit sans cesse se pencher pour rester sur place, c'est que le zero est decale -> on le deplace doucement
+    if (doux >= 1.0f && fIdx < 0 && fabsf(vRef) < 0.02f && fabsf(rRef) < 20) {
+      R.zero = constrain(R.zero + 0.4f * angleCible * DT, zeroCalib - 20.0f, zeroCalib + 20.0f);
+    }
     float e = err - angleCible;
     integ = constrain(integ + e * DT, -2.0f, 2.0f);
     static float gF = 0; gF += (gyroP - gF) * constrain(6.2832f * R.fg * DT, 0.0f, 1.0f);   // gyro filtre (anti-vibration)
@@ -562,9 +570,9 @@ void tacheControle(void*) {
 
     // securite "toupie" : il tourne sur lui-meme sans qu'on le demande -> un moteur est a l'envers
     { static float tToupie = 0;
-      bool opposes = vG * vD < 0 && fabsf(vG) > 0.12f && fabsf(vD) > 0.12f;   // une roue avance, l'autre recule
-      if ((fabsf(gyroL) > 60 || opposes) && fabsf(rRef) < 15 && fabsf(r1) < 15 && fIdx < 0) tToupie += DT; else tToupie = 0;
-      if (tToupie > 0.2f) { tToupie = 0; etat = DESARME; verrou = true; moteursStop(); bipsADonner = 4; fIdx = -1; figureActive = -1; raisonCoupure = 5; continue; } }
+      bool opposes = vG * vD < 0 && fabsf(vG) > 0.15f && fabsf(vD) > 0.15f;   // une roue avance, l'autre recule
+      if (fabsf(gyroL) > 150 && opposes && fabsf(rRef) < 15 && fabsf(r1) < 15 && fIdx < 0 && doux >= 1.0f) tToupie += DT; else tToupie = 0;
+      if (tToupie > 0.5f) { tToupie = 0; etat = DESARME; verrou = true; moteursStop(); bipsADonner = 4; fIdx = -1; figureActive = -1; raisonCoupure = 5; continue; } }
     // securite emballement (ex. roues en l'air) : pleine puissance > 1 s ou vitesse folle -> coupure
     if (doux >= 1.0f && fabsf(u) >= M.pwmMax * 0.97f) satT += DT; else satT = 0;
     if (satT > 1.5f || fabsf(vitesse) > M.vmax + 1.0f) {
@@ -599,7 +607,7 @@ void envoyerCfg() {
 
 void sauver() {
   prefs.putFloat("kp", R.kp); prefs.putFloat("kd", R.kd); prefs.putFloat("ki", R.ki); prefs.putFloat("kv", R.kv);
-  prefs.putFloat("kx", R.kx); prefs.putFloat("kc", R.kc); prefs.putFloat("kcd", R.kcd); prefs.putFloat("zero", R.zero);
+  prefs.putFloat("kx", R.kx); prefs.putFloat("kc", R.kc); prefs.putFloat("kcd", R.kcd); prefs.putFloat("zero", R.zero); prefs.putFloat("zc", zeroCalib);
   prefs.putFloat("mort", R.mort); prefs.putFloat("fg", R.fg); prefs.putFloat("tv", R.tv); prefs.putFloat("ks", R.ks); prefs.putFloat("kix", R.kix); prefs.putInt("mode", modeActif);
   prefs.putInt("sA", SENS_ANGLE); prefs.putInt("sMG", SENS_MOT_G); prefs.putInt("sMD", SENS_MOT_D);
   prefs.putInt("sEG", SENS_ENC_G); prefs.putInt("sED", SENS_ENC_D); prefs.putInt("sL", SENS_LACET);
@@ -608,14 +616,15 @@ void sauver() {
 void charger() {
   R.kp = prefs.getFloat("kp", R.kp); R.kd = prefs.getFloat("kd", R.kd); R.ki = prefs.getFloat("ki", R.ki);
   R.kv = prefs.getFloat("kv", R.kv); R.kx = prefs.getFloat("kx", R.kx); R.kc = prefs.getFloat("kc", R.kc);
-  R.kcd = prefs.getFloat("kcd", R.kcd); R.zero = prefs.getFloat("zero", R.zero); R.mort = prefs.getFloat("mort", R.mort); R.fg = prefs.getFloat("fg", R.fg); R.tv = prefs.getFloat("tv", R.tv); R.ks = prefs.getFloat("ks", R.ks); R.kix = prefs.getFloat("kix", R.kix);
+  R.kcd = prefs.getFloat("kcd", R.kcd); R.zero = prefs.getFloat("zero", R.zero); zeroCalib = prefs.getFloat("zc", R.zero); R.mort = prefs.getFloat("mort", R.mort); R.fg = prefs.getFloat("fg", R.fg); R.tv = prefs.getFloat("tv", R.tv); R.ks = prefs.getFloat("ks", R.ks); R.kix = prefs.getFloat("kix", R.kix);
   modeActif = constrain(prefs.getInt("mode", 0), 0, 2);
   SENS_ANGLE = prefs.getInt("sA", 1) < 0 ? -1 : 1; SENS_MOT_G = prefs.getInt("sMG", 1) < 0 ? -1 : 1;
-  SENS_MOT_D = prefs.getInt("sMD", 1) < 0 ? -1 : 1; SENS_ENC_G = prefs.getInt("sEG", 1) < 0 ? -1 : 1;
+  SENS_MOT_D = prefs.getInt("sMD", -1) < 0 ? -1 : 1; SENS_ENC_G = prefs.getInt("sEG", 1) < 0 ? -1 : 1;
   SENS_ENC_D = prefs.getInt("sED", 1) < 0 ? -1 : 1; SENS_LACET = prefs.getInt("sL", 1) < 0 ? -1 : 1;
-  if (prefs.getInt("v4g", 0) != 1) {   // version 4 : sur le robot d'Aboubacar (deja regle en v3) le moteur GAUCHE
-    if (prefs.getInt("v3", 0) == 3) { SENS_MOT_G = -SENS_MOT_G; prefs.putInt("sMG", SENS_MOT_G); }   // tournait a l'envers -> inverse UNE fois
-    prefs.putInt("v4g", 1);
+  if (prefs.getInt("v5s", 0) != 1) {   // version 5 : les sens trouves par Aboubacar (G +, D inverse, encodeurs +, rotation +)
+    SENS_MOT_G = 1; SENS_MOT_D = -1; SENS_ENC_G = 1; SENS_ENC_D = 1; SENS_LACET = 1;
+    prefs.putInt("sMG", 1); prefs.putInt("sMD", -1); prefs.putInt("sEG", 1); prefs.putInt("sED", 1); prefs.putInt("sL", 1);
+    prefs.putInt("v5s", 1);
   }
   if (prefs.getInt("v4", 0) != 4) {   // nouvelle version : on repart des valeurs calculees (LQR)
     Reglages d; R.kp = d.kp; R.kd = d.kd; R.kv = d.kv; R.kx = d.kx; R.mort = d.mort; R.ki = 0;

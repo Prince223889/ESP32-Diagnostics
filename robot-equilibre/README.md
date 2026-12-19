@@ -7,7 +7,8 @@ GitHub compile automatiquement à chaque modification (onglet **Actions**).
 Les fichiers prêts à flasher sont dans la release **robot-equilibre** :
 `1-test-robot-equilibre-0x0.bin` et `2-robot-equilibre-0x0.bin`, à flasher à l'adresse **0x0**.
 
-## Version 4 (LQR, 1000 Hz)
+## Version 5 (LQR, 1000 Hz)
+- Sens des roues d Aboubacar par defaut (G +, D inverse), apprentissage lent du zero, securite toupie plus prudente.
 - Commande LQR calculée sur un modèle du robot, 1000 décisions par seconde.
 - MPU monté dans n'importe quel sens : page web → « Mise en route » (étape 1 robot droit, étape 2 penché en avant, étape 3 sens des roues).
 - Anti-vibration contre le jeu des réducteurs (zone morte douce, filtre gyro, amortissement plus doux à faible puissance).

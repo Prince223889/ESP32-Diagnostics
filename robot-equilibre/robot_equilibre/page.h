@@ -40,7 +40,7 @@ a{color:#f2c218}
 </div>
 <div style="display:flex;flex-direction:column;gap:8px">
 <details id="mer" open><summary>Mise en route (à faire une fois)</summary>
-<div class="h"><b>1.</b> Tiens le robot <b>bien droit</b> (comme s'il tenait tout seul), immobile, puis appuie :</div>
+<div class="h"><b>1.</b> Tiens le robot <b>bien droit</b>, immobile, puis appuie. Astuce : pose ton téléphone à plat contre le côté du robot avec une appli « niveau à bulle » (90°). <b>Si tu as bougé ou refixé le MPU, refais les étapes 1 et 2.</b></div>
 <button id="c1" style="width:100%">Étape 1 : robot DROIT</button>
 <div class="h"><b>2.</b> Penche-le <b>vers l'AVANT</b> d'environ 30°, immobile, puis appuie :</div>
 <button id="c2" style="width:100%">Étape 2 : robot penché en AVANT</button>
