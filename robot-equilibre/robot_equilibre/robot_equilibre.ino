@@ -68,15 +68,17 @@ const char* WIFI_MDP = "12345678";
 // Valeurs de depart : LQR calcule sur le modele du robot, puis ajuste pour resister au jeu des reducteurs.
 // Verifiees en simulation sur 40 robots tires au hasard (masse +-30 %, centre de gravite 3,5 a 10 cm,
 // jeu 0,3 a 3 deg, batterie 6,8 a 8,3 V, MPU monte dans n'importe quel sens) : 0 chute sur 120 essais.
-#define KP_DEF 42.0f
-#define KD_DEF 2.15f
-#define KV_DEF 19.0f
-#define KX_DEF 9.7f
-#define MORT_DEF 3.0f
-#define FG_DEF 15.0f
+#define KP_DEF 58.7f    // v9 : re-optimise avec le VRAI frottement des moteurs (mesure dans les journaux)
+#define KD_DEF 1.54f
+#define KV_DEF 15.0f
+#define KX_DEF 4.8f
+#define MORT_DEF 0.0f
+#define MORTG_DEF 45.0f   // mesure sur le robot d'Aboubacar (journaux) : roue gauche ~70 PWM, droite ~100 PWM
+#define MORTD_DEF 65.0f
+#define FG_DEF 24.0f
 #define TV_DEF 0.0f      // astuce "vitesse par le gyroscope" : disponible (Expert) mais coupee par defaut
-#define KS_DEF 0.65f     // astuce "amortissement plus doux quand les moteurs poussent a peine"
-#define KIX_DEF 0.5f
+#define KS_DEF 0.8f     // astuce "amortissement plus doux quand les moteurs poussent a peine"
+#define KIX_DEF 0.0f
 // modele du robot pour deviner la vitesse rapide avec le gyroscope (le jeu des reducteurs trompe les encodeurs)
 // moment cinetique autour du point de contact : D*a + G2*theta'' = G1*sin(theta)
 const float IMU_A = 5.08f;    // G1/D (m/s2 par rad)
@@ -92,6 +94,7 @@ struct Reglages {
   float kcd = 0.6f;    // PWM par degre/s d'erreur de vitesse de rotation
   float zero = 0.0f;   // angle d'equilibre (calibre)
   float mort = MORT_DEF;  // zone morte moteur (PWM ajoute pour vaincre le frottement du reducteur)
+  float mortG = MORTG_DEF, mortD = MORTD_DEF;   // zone morte MESUREE de chaque roue (etape 3) : PWM ou la roue commence a tourner
   float fg = FG_DEF;      // filtre anti-vibration sur le gyroscope (Hz)
   float tv = TV_DEF;      // vitesse : temps de fusion encodeurs/gyroscope (s) (0 = encodeurs seuls)
   float ks = KS_DEF;      // amortissement quand les moteurs poussent a peine (1 = normal, 0.5 = moitie)
@@ -146,7 +149,7 @@ Ligne journal[NJ]; volatile int jN = 0, jDebut = 0;
 float jAC = 0, jU = 0, jVG = 0, jVD = 0;   // derniere consigne d'angle et commande (pour le journal)
 void journaliser(float angleCibleJ, float uJ);
 volatile int autoPhase = -1;             // auto-calibrage des sens (-1 = inactif)
-char autoMsg[110] = "";
+char autoMsg[200] = "";
 volatile bool aSauver = false;           // demande d'enregistrement (fait dans loop)
 volatile int figureDemandee = -1;
 volatile int figureActive = -1;
@@ -447,9 +450,28 @@ void tacheControle(void*) {
                     aSauver = true; autoPhase = -1; break;
                   }
                   SENS_ENC_G = dG > 0 ? 1 : -1; SENS_ENC_D = dD > 0 ? 1 : -1;
-                  snprintf(autoMsg, sizeof(autoMsg), "Etape 3 OK : tout est regle et enregistre (moteurs %s, encodeurs %s). Etape 4 : Autoriser l'armement.",
-                           ECH_MOT ? "echanges" : "normaux", ECH_ENC ? "echanges" : "normaux");
-                  aSauver = true; autoPhase = -1;
+                  strcpy(autoMsg, "Sens OK. Mesure de la force de demarrage des roues...");
+                  autoPhase = 6; tA = 0;
+                } break;
+        case 6: case 7: {   // ZONE MORTE : on monte doucement la puissance d'une roue jusqu'a ce qu'elle tourne
+                  static long c0; static float pw;
+                  long c = (autoPhase == 6) ? cG : cD;
+                  if (tA == 0) { c0 = c; pw = 20; }
+                  tA += DT; pw += 120.0f * DT;           // +120 PWM par seconde
+                  if (autoPhase == 6) moteur(0, pw); else moteur(1, pw);
+                  bool bouge = labs(c - c0) >= 6;
+                  if (bouge || pw > 200) {
+                    moteursStop();
+                    float m = bouge ? 0.65f * pw : 55.0f;   // on compense 65 % du seuil (optimise en simulation : moins de vibration)
+                    if (autoPhase == 6) R.mortG = m; else R.mortD = m;
+                    tA = 0;
+                    if (autoPhase == 6) autoPhase = 7;
+                    else {
+                      snprintf(autoMsg, sizeof(autoMsg), "Etape 3 OK : moteurs %s, encodeurs %s, demarrage G %.0f / D %.0f PWM. Tout est enregistre. Etape 4 : Autoriser l'armement.",
+                               ECH_MOT ? "echanges" : "normaux", ECH_ENC ? "echanges" : "normaux", R.mortG / 0.65f, R.mortD / 0.65f);
+                      aSauver = true; autoPhase = -1;
+                    }
+                  }
                 } break;
       }
       if (autoPhase >= 0) continue;
@@ -556,11 +578,14 @@ void tacheControle(void*) {
     static float memX = 0;
     if (doux < 1.0f) { position = 0; xCible = 0; integ = 0; memX = 0; }
     memX = constrain(memX + (position - xCible) * DT, -3.0f / max(R.kix, 0.1f), 3.0f / max(R.kix, 0.1f));   // memoire de position (max 3 deg)
+    // s'il a ete pousse loin, il ne cherche pas a revenir de plus de 25 cm (il "oublie" le reste)
+    if (position - xCible > 0.25f) xCible = position - 0.25f; else if (position - xCible < -0.25f) xCible = position + 0.25f;
     float angleCible = -(R.kv * doux * (vitesse - vRef) + R.kx * (position - xCible) + R.kix * memX);
+    bool satCible = fabsf(angleCible) > M.inclMax;
     angleCible = constrain(angleCible, -M.inclMax, M.inclMax);
     // ---------- APPRENTISSAGE DU ZERO : le robot trouve tout seul son vrai point d'equilibre ----------
     // s'il doit sans cesse se pencher pour rester sur place, c'est que le zero est decale -> on le deplace doucement
-    if (doux >= 1.0f && fIdx < 0 && fabsf(vRef) < 0.02f && fabsf(rRef) < 20) {
+    if (doux >= 1.0f && fIdx < 0 && fabsf(vRef) < 0.02f && fabsf(rRef) < 20 && !satCible) {
       R.zero = constrain(R.zero + 0.4f * angleCible * DT, zeroCalib - 20.0f, zeroCalib + 20.0f);
     }
     float e = err - angleCible;
@@ -575,9 +600,9 @@ void tacheControle(void*) {
     // si on observe l'inverse, les moteurs poussent dans le mauvais sens -> on inverse moteurs + encodeurs + rotation
     { static float cor = 0, absC = 0, exc = 0, gPrec = 0, uApp = 0; static int alertes = 0;
       if (tDepuisArme <= DT * 1.5f) { cor = 0; absC = 0; exc = 0; gPrec = gyroP; uApp = 0; }
-      if (tDepuisArme > 0.05f && tDepuisArme < 0.35f) { float c = uApp * (gyroP - gPrec); cor += c; absC += fabsf(c); exc += fabsf(uApp) * DT; }
+      if (tDepuisArme > 0.05f && tDepuisArme < 0.5f) { float c = uApp * (gyroP - gPrec); cor += c; absC += fabsf(c); exc += fabsf(uApp) * DT; }
       gPrec = gyroP; uApp = 0.5f * (pwmG + pwmD);   // commande reellement appliquee au tour precedent
-      if (tDepuisArme >= 0.35f && tDepuisArme < 0.35f + DT * 1.5f && exc > 3.0f) {
+      if (tDepuisArme >= 0.5f && tDepuisArme < 0.5f + DT * 1.5f && exc > 3.0f) {
         if (cor > 0.6f * absC) alertes++; else alertes = 0;          // il faut 2 essais de suite pour etre sur
         if (alertes >= 2) {
           alertes = 0;
@@ -591,9 +616,11 @@ void tacheControle(void*) {
     float uT = R.kc * (capCible - cap) + R.kcd * (rRef - gyroL);
     uT = constrain(uT, -80.0f, 80.0f);
     float g2 = u - uT, d2 = u + uT;   // tourner a gauche : roue droite plus vite
-    g2 += R.mort * constrain(g2 / 6.0f, -1.0f, 1.0f);   // zone morte compensee EN DOUCEUR (pas de saut = pas de vibration)
-    d2 += R.mort * constrain(d2 / 6.0f, -1.0f, 1.0f);
-    float lim = M.pwmMax * (0.3f + 0.7f * doux);
+    // zone morte de CHAQUE roue compensee en douceur : sans ca, la roue ne bouge pas tant que la commande
+    // n'a pas depasse ~70-100 PWM -> le robot "attend" puis part d'un coup (balancement + vibration)
+    g2 += (R.mortG + R.mort) * constrain(g2 / 8.0f, -1.0f, 1.0f);
+    d2 += (R.mortD + R.mort) * constrain(d2 / 8.0f, -1.0f, 1.0f);
+    float lim = M.pwmMax * (0.55f + 0.45f * doux);   // au moins 55 % : sinon les roues (zone morte ~100 PWM) ne bougent pas au demarrage
     g2 = constrain(g2, -lim, lim); d2 = constrain(d2, -lim, lim);
 
     // ---------- AUTO-REGLAGE : le robot observe son comportement toutes les 2 s et corrige ses reglages ----------
@@ -656,7 +683,7 @@ void journaliser(float angleCibleJ, float uJ) {   // appele 100 fois par seconde
 void envoyerJSON(const String& s) { serveur.send(200, "application/json", s); }
 float argF(const char* n, float def) { return serveur.hasArg(n) ? serveur.arg(n).toFloat() : def; }
 void envoyerTelemetrie() {
-  char b[900];
+  char b[1100];
   snprintf(b, sizeof(b), "{\"a\":%.2f,\"v\":%.3f,\"x\":%.3f,\"pg\":%.0f,\"pd\":%.0f,\"e\":%d,\"m\":%d,\"f\":%d,\"k\":%d,\"o\":%d,\"cg\":%ld,\"cd\":%ld,\"c\":%.1f,\"d\":%d,\"w\":%.1f,\"rc\":%d,\"au\":%d,\"am\":\"%s\",\"ar\":%d,\"rm\":\"%s\",\"cp\":%d,\"cm\":\"%s\",\"lp\":%u,\"co\":%d,\"em\":%d}",
            (float)(angle - R.zero), (float)vitesse, (float)position, (float)pwmG, (float)pwmD, (int)etat, (int)modeActif,
            (int)figureActive, (int)verrou, (int)(mpuOK && erreursMPU == 0), (long)cptG, (long)cptD, (float)cap, (int)conduite, (float)armRestant, (int)raisonCoupure, (int)autoPhase, autoMsg, (int)autoReglage, reglMsg, (int)calPhase, calMsg, (unsigned)lpMax, (int)capteurOK, (int)encGmort + 2 * (int)encDmort);
@@ -665,16 +692,16 @@ void envoyerTelemetrie() {
 void envoyerCfg() {
   char b[600];
   Reglages d;
-  snprintf(b, sizeof(b), "{\"dkp\":%.1f,\"dkd\":%.2f,\"dkv\":%.2f,\"dkx\":%.2f,\"fg\":%.0f,\"tv\":%.2f,\"ks\":%.2f,\"kix\":%.1f,\"kp\":%.1f,\"kd\":%.2f,\"ki\":%.1f,\"kv\":%.2f,\"kx\":%.2f,\"kc\":%.2f,\"kcd\":%.2f,\"mort\":%.0f,"
+  snprintf(b, sizeof(b), "{\"dkp\":%.1f,\"dkd\":%.2f,\"dkv\":%.2f,\"dkx\":%.2f,\"fg\":%.0f,\"tv\":%.2f,\"ks\":%.2f,\"kix\":%.1f,\"kp\":%.1f,\"kd\":%.2f,\"ki\":%.1f,\"kv\":%.2f,\"kx\":%.2f,\"kc\":%.2f,\"kcd\":%.2f,\"mort\":%.0f,\"mortG\":%.0f,\"mortD\":%.0f,"
            "\"angle\":%d,\"mg\":%d,\"md\":%d,\"eg\":%d,\"ed\":%d,\"lacet\":%d,\"ar\":%d,\"xm\":%d,\"xe\":%d}",
-           d.kp, d.kd, d.kv, d.kx, R.fg, R.tv, R.ks, R.kix, R.kp, R.kd, R.ki, R.kv, R.kx, R.kc, R.kcd, R.mort, (int)SENS_ANGLE, (int)SENS_MOT_G, (int)SENS_MOT_D, (int)SENS_ENC_G, (int)SENS_ENC_D, (int)SENS_LACET, (int)autoReglage, ECH_MOT ? -1 : 1, ECH_ENC ? -1 : 1);
+           d.kp, d.kd, d.kv, d.kx, R.fg, R.tv, R.ks, R.kix, R.kp, R.kd, R.ki, R.kv, R.kx, R.kc, R.kcd, R.mort, R.mortG, R.mortD, (int)SENS_ANGLE, (int)SENS_MOT_G, (int)SENS_MOT_D, (int)SENS_ENC_G, (int)SENS_ENC_D, (int)SENS_LACET, (int)autoReglage, ECH_MOT ? -1 : 1, ECH_ENC ? -1 : 1);
   envoyerJSON(b);
 }
 
 void sauver() {
   prefs.putFloat("kp", R.kp); prefs.putFloat("kd", R.kd); prefs.putFloat("ki", R.ki); prefs.putFloat("kv", R.kv);
   prefs.putFloat("kx", R.kx); prefs.putFloat("kc", R.kc); prefs.putFloat("kcd", R.kcd); prefs.putFloat("zero", R.zero); prefs.putFloat("zc", zeroCalib);
-  prefs.putFloat("mort", R.mort); prefs.putFloat("fg", R.fg); prefs.putFloat("tv", R.tv); prefs.putFloat("ks", R.ks); prefs.putFloat("kix", R.kix); prefs.putInt("mode", modeActif);
+  prefs.putFloat("mort", R.mort); prefs.putFloat("mG", R.mortG); prefs.putFloat("mD", R.mortD); prefs.putFloat("fg", R.fg); prefs.putFloat("tv", R.tv); prefs.putFloat("ks", R.ks); prefs.putFloat("kix", R.kix); prefs.putInt("mode", modeActif);
   prefs.putInt("sA", SENS_ANGLE); prefs.putInt("sMG", SENS_MOT_G); prefs.putInt("sMD", SENS_MOT_D);
   prefs.putInt("xM", ECH_MOT); prefs.putInt("xE", ECH_ENC);
   prefs.putInt("sEG", SENS_ENC_G); prefs.putInt("sED", SENS_ENC_D); prefs.putInt("sL", SENS_LACET);
@@ -683,7 +710,7 @@ void sauver() {
 void charger() {
   R.kp = prefs.getFloat("kp", R.kp); R.kd = prefs.getFloat("kd", R.kd); R.ki = prefs.getFloat("ki", R.ki);
   R.kv = prefs.getFloat("kv", R.kv); R.kx = prefs.getFloat("kx", R.kx); R.kc = prefs.getFloat("kc", R.kc);
-  R.kcd = prefs.getFloat("kcd", R.kcd); R.zero = prefs.getFloat("zero", R.zero); zeroCalib = prefs.getFloat("zc", R.zero); R.mort = prefs.getFloat("mort", R.mort); R.fg = prefs.getFloat("fg", R.fg); R.tv = prefs.getFloat("tv", R.tv); R.ks = prefs.getFloat("ks", R.ks); R.kix = prefs.getFloat("kix", R.kix);
+  R.kcd = prefs.getFloat("kcd", R.kcd); R.zero = prefs.getFloat("zero", R.zero); zeroCalib = prefs.getFloat("zc", R.zero); R.mort = prefs.getFloat("mort", R.mort); R.mortG = prefs.getFloat("mG", R.mortG); R.mortD = prefs.getFloat("mD", R.mortD); R.fg = prefs.getFloat("fg", R.fg); R.tv = prefs.getFloat("tv", R.tv); R.ks = prefs.getFloat("ks", R.ks); R.kix = prefs.getFloat("kix", R.kix);
   modeActif = constrain(prefs.getInt("mode", 0), 0, 2);
   SENS_ANGLE = prefs.getInt("sA", 1) < 0 ? -1 : 1; SENS_MOT_G = prefs.getInt("sMG", 1) < 0 ? -1 : 1;
   ECH_MOT = prefs.getInt("xM", 0) ? 1 : 0; ECH_ENC = prefs.getInt("xE", 0) ? 1 : 0;
@@ -701,7 +728,8 @@ void charger() {
     prefs.putInt("sMG", 1); prefs.putInt("sMD", -1); prefs.putInt("sEG", 1); prefs.putInt("sED", 1); prefs.putInt("sL", 1);
     prefs.putInt("v5s", 1);
   }
-  if (prefs.getInt("v4", 0) != 4) {   // nouvelle version : on repart des valeurs calculees (LQR)
+  if (prefs.getInt("v4", 0) != 4 || prefs.getInt("v9g", 0) != 1) {   // nouvelle version : on repart des nouvelles valeurs calculees
+    prefs.putInt("v9g", 1);
     Reglages d; R.kp = d.kp; R.kd = d.kd; R.kv = d.kv; R.kx = d.kx; R.mort = d.mort; R.ki = 0;
     R.fg = d.fg; R.tv = d.tv; R.ks = d.ks; R.kix = d.kix;
     prefs.putInt("v4", 4);
@@ -793,6 +821,7 @@ void routesWeb() {
   serveur.on("/p", []() {
     R.kp = argF("kp", R.kp); R.kd = argF("kd", R.kd); R.ki = argF("ki", R.ki); R.kv = argF("kv", R.kv);
     R.kx = argF("kx", R.kx); R.kc = argF("kc", R.kc); R.kcd = argF("kcd", R.kcd); R.mort = argF("mort", R.mort);
+    R.mortG = constrain(argF("mortG", R.mortG), 0.0f, 150.0f); R.mortD = constrain(argF("mortD", R.mortD), 0.0f, 150.0f);
     R.fg = constrain(argF("fg", R.fg), 5.0f, 100.0f);
     R.tv = constrain(argF("tv", R.tv), 0.0f, 1.0f); R.ks = constrain(argF("ks", R.ks), 0.2f, 1.0f); R.kix = constrain(argF("kix", R.kix), 0.0f, 20.0f);
     serveur.send(200, "text/plain", "ok");
