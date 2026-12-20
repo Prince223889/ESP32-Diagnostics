@@ -659,6 +659,33 @@ void tacheControle(void*) {
       if (tToupie > 0.3f) { tToupie = 0; etat = DESARME; verrou = true; moteursStop(); bipsADonner = 4; fIdx = -1; figureActive = -1; raisonCoupure = 5; continue; } }
     // securite emballement (ex. roues en l'air) : pleine puissance > 1 s ou vitesse folle -> coupure
     if (doux >= 1.0f && fabsf(u) >= M.pwmMax * 0.97f) satT += DT; else satT = 0;
+    // ---------- VERIFICATION DES ENCODEURS (prudente) ----------
+    // quand un moteur pousse fort, sa roue ACCELERE dans le sens de la poussee (mesure 30 ms plus tard).
+    // Les journaux d'Aboubacar montraient l'inverse 95 % du temps -> encodeurs a l'envers -> le robot s'emballe.
+    // On ne corrige que si c'est net sur BEAUCOUP de mesures et pour les DEUX roues.
+    { static float hp[2][4], hv[2][4]; static int k = 0, n = 0; static int ok[2] = {0, 0}, bad[2] = {0, 0}; static float tPrec = 0;
+      if (tDepuisArme < tPrec) { n = 0; } tPrec = tDepuisArme;   // les comptes continuent d'un essai a l'autre
+      if (++k >= (int)(0.01f / DT)) { k = 0;
+        int j = n % 4;
+        for (int w = 0; w < 2; w++) {
+          float p = w ? pwmD : pwmG, v = w ? vD : vG;
+          if (n >= 3) { int i0 = (n - 3) % 4; float a = v - hv[w][i0];
+            if (fabsf(hp[w][i0]) > 150 && fabsf(a) > 0.02f) { if ((hp[w][i0] > 0) == (a > 0)) ok[w]++; else bad[w]++; } }
+          hp[w][j] = p; hv[w][j] = v;
+        }
+        n++;
+      }
+      int tot0 = ok[0] + bad[0], tot1 = ok[1] + bad[1];
+      if (tot0 >= 80 && tot1 >= 80) {
+        if (bad[0] > 6 * ok[0] && bad[1] > 6 * ok[1]) {
+          SENS_ENC_G = -SENS_ENC_G; SENS_ENC_D = -SENS_ENC_D;
+          etat = DESARME; verrou = true; moteursStop(); bipsADonner = 3; fIdx = -1; figureActive = -1; raisonCoupure = 6; aSauver = true;
+          ok[0] = ok[1] = bad[0] = bad[1] = 0;
+          continue;
+        }
+        ok[0] = ok[1] = bad[0] = bad[1] = 0;
+      }
+    }
     if (satT > 2.5f || fabsf(vitesse) > M.vmax + 1.0f) {
       etat = DESARME; verrou = true; moteursStop(); bipsADonner = 4; satT = 0; fIdx = -1; figureActive = -1; raisonCoupure = 2;
       continue;
