@@ -1,5 +1,5 @@
 /*
-  ROBOT AUTO-EQUILIBRE — VERSION v11 (version finale)
+  ROBOT AUTO-EQUILIBRE — VERSION v12
   ESP32 DevKit · 2 x BTS7960 · MPU-6050/6500 · 2 encodeurs REV · moteurs REV HD Hex (5:1 + 3:1) · batterie 2S
 
   EQUILIBRE
@@ -12,6 +12,10 @@
   - v11 : mode Douceur (verre d'eau) : il peut se pencher plus pour freiner s'il part trop vite
   - Zone morte de chaque roue compensee (mesuree a l'etape 3), gyro filtre, amortissement doux a faible puissance
   - Apprentissage automatique du zero, auto-reglage optionnel
+
+  v12 : amortissement 0,9 (3 fois moins de tremblement), reglages remis a neuf (ils etaient au minimum),
+        20 figures (Oui, Non, Etoile, Valse, Moonwalk, Timide, Fleur, Spectacle...), securite "bloque",
+        le cap ne s'accumule plus quand il est coince, journal avec Kp/Kd/mode/version
 
   SECURITES ET DIAGNOSTICS
   - Coupure au-dela de 65 deg, emballement, MPU perdu, toupie, page qui ne repond plus
@@ -78,7 +82,7 @@ const char* WIFI_MDP = "12345678";
 // Verifiees en simulation sur 40 robots tires au hasard (masse +-30 %, centre de gravite 3,5 a 10 cm,
 // jeu 0,3 a 3 deg, batterie 6,8 a 8,3 V, MPU monte dans n'importe quel sens) : 0 chute sur 120 essais.
 #define KP_DEF 58.7f    // v9 : re-optimise avec le VRAI frottement des moteurs (mesure dans les journaux)
-#define KD_DEF 1.54f
+#define KD_DEF 0.90f   // v12 : moins d'amortissement = 3 fois moins de tremblement (simulation 60 robots, aussi sur)
 #define KV_DEF 15.0f
 #define KX_DEF 4.8f
 #define MORT_DEF 0.0f
@@ -168,7 +172,7 @@ volatile int autoPhase = -1;             // auto-calibrage des sens (-1 = inacti
 volatile int diagPhase = -1;             // diagnostic des roues (-1 = inactif, 0 = roue gauche, 1 = roue droite)
 char diagMsg[260] = "";
 volatile float reserveAff = 0;           // pour la page : moteurs presque a fond (0..1)
-const char* VERSION = "v11";
+const char* VERSION = "v12";
 const float DIAG_PWM = 160.0f;           // puissance du diagnostic (63 %)
 const float DIAG_VNOM = DIAG_VNOM_DEF;   // vitesse attendue d'une roue en l'air a 160 PWM, batterie chargee (m/s)
 char autoMsg[200] = "";
@@ -281,6 +285,17 @@ const Etape FIG_SALUT[]    = {{'A', 0.08f}, {'A', -0.08f}, {'P', 0.3f}, {'A', 0.
 const Etape FIG_ZIGZAG[]   = {{'T', 45}, {'A', 0.3f}, {'T', -90}, {'A', 0.3f}, {'T', 90}, {'A', 0.3f}, {'T', -45}};
 const Etape FIG_PATROUILLE[] = {{'A', 0.5f}, {'P', 0.5f}, {'A', -0.5f}, {'P', 0.5f}, {'A', 0.5f}, {'P', 0.5f}, {'A', -0.5f}};
 const Etape FIG_DEMO[]     = {{'T', 90}, {'A', 0.3f}, {'C', 180}, {'A', 0.3f}, {'T', -90}, {'T', 360}, {'A', 0.1f}, {'A', -0.1f}, {'C', -360}};
+// v12 : nouvelles figures pour les demonstrations
+const Etape FIG_OUI[]      = {{'A', 0.05f}, {'A', -0.05f}, {'A', 0.05f}, {'A', -0.05f}, {'A', 0.05f}, {'A', -0.05f}};
+const Etape FIG_NON[]      = {{'T', 25}, {'T', -50}, {'T', 50}, {'T', -50}, {'T', 25}};
+const Etape FIG_ETOILE[]   = {{'A', 0.4f}, {'T', 144}, {'A', 0.4f}, {'T', 144}, {'A', 0.4f}, {'T', 144}, {'A', 0.4f}, {'T', 144}, {'A', 0.4f}, {'T', 144}};
+const Etape FIG_VALSE[]    = {{'C', 180}, {'R', 360}, {'C', -180}, {'R', -360}, {'C', 180}, {'R', 360}};
+const Etape FIG_MOON[]     = {{'A', -0.12f}, {'T', 12}, {'T', -24}, {'T', 12}, {'A', -0.12f}, {'T', 12}, {'T', -24}, {'T', 12}, {'A', -0.12f}, {'R', 360}};
+const Etape FIG_TIMIDE[]   = {{'A', 0.25f}, {'P', 0.4f}, {'A', -0.35f}, {'T', 180}, {'P', 1.2f}, {'T', -180}, {'A', 0.08f}, {'A', -0.08f}};
+const Etape FIG_FLEUR[]    = {{'C', 180}, {'T', 90}, {'C', 180}, {'T', 90}, {'C', 180}, {'T', 90}, {'C', 180}, {'T', 90}};
+const Etape FIG_SHOW[]     = {{'A', 0.08f}, {'A', -0.08f}, {'P', 0.5f}, {'R', 360}, {'P', 0.3f}, {'A', 0.05f}, {'A', -0.05f}, {'A', 0.05f}, {'A', -0.05f},
+                              {'C', 180}, {'R', 360}, {'C', -180}, {'A', -0.12f}, {'T', 12}, {'T', -24}, {'T', 12}, {'A', -0.12f},
+                              {'T', 25}, {'T', -50}, {'T', 25}, {'P', 0.3f}, {'R', 720}, {'P', 0.5f}, {'R', -720}, {'P', 0.5f}, {'A', 0.08f}, {'A', -0.08f}};
 #define NB(x) (int)(sizeof(x) / sizeof(x[0]))
 struct Figure { const char* nom; const Etape* e; int n; };
 const Figure FIGURES[] = {
@@ -288,6 +303,8 @@ const Figure FIGURES[] = {
   {"Danse", FIG_DANSE, NB(FIG_DANSE)}, {"Slalom", FIG_SLALOM, NB(FIG_SLALOM)}, {"Cercle", FIG_CERCLE, NB(FIG_CERCLE)},
   {"Huit", FIG_HUIT, NB(FIG_HUIT)}, {"Toupie", FIG_TOUPIE, NB(FIG_TOUPIE)}, {"Salut", FIG_SALUT, NB(FIG_SALUT)},
   {"Zigzag", FIG_ZIGZAG, NB(FIG_ZIGZAG)}, {"Patrouille", FIG_PATROUILLE, NB(FIG_PATROUILLE)}, {"Demo", FIG_DEMO, NB(FIG_DEMO)},
+  {"Oui", FIG_OUI, NB(FIG_OUI)}, {"Non", FIG_NON, NB(FIG_NON)}, {"Etoile", FIG_ETOILE, NB(FIG_ETOILE)}, {"Valse", FIG_VALSE, NB(FIG_VALSE)},
+  {"Moonwalk", FIG_MOON, NB(FIG_MOON)}, {"Timide", FIG_TIMIDE, NB(FIG_TIMIDE)}, {"Fleur", FIG_FLEUR, NB(FIG_FLEUR)}, {"Spectacle", FIG_SHOW, NB(FIG_SHOW)},
 };
 const int NB_FIG = NB(FIGURES);
 
@@ -565,7 +582,7 @@ void tacheControle(void*) {
         if (fEtape >= F.n) { fIdx = -1; figureActive = -1; }
         else {
           const Etape& E = F.e[fEtape];
-          if (!fInit) { fInit = true; fDepart = (E.type == 'A') ? position : ((E.type == 'T' || E.type == 'C') ? capCible : 0); fTemps = 0; }
+          if (!fInit) { fInit = true; fDepart = (E.type == 'A') ? position : ((E.type == 'T' || E.type == 'R' || E.type == 'C') ? capCible : 0); fTemps = 0; }
           fTemps += DT;
           float vFig = min(M.vmax, 0.35f), rFig = min(M.rmax, 120.0f);
           bool fini = false;
@@ -574,11 +591,11 @@ void tacheControle(void*) {
             float reste = fabsf(E.valeur) - fait;
             vVoulu = (E.valeur >= 0 ? 1 : -1) * constrain(reste * 1.2f, 0.0f, vFig);
             fini = reste < 0.02f && fabsf(vitesse) < 0.05f;
-          } else if (E.type == 'T') {
+          } else if (E.type == 'T' || E.type == 'R') {   // R = rotation rapide (vitesse max du mode)
             float sg = (E.valeur >= 0 ? 1 : -1);
             float predit = capCible + rRef * 2.0f * M.tau;              // anticipe le retard du filtre de douceur
             float reste = fabsf(E.valeur) - (predit - fDepart) * sg;
-            rVoulu = sg * constrain(reste * 2.0f, 0.0f, rFig);
+            rVoulu = sg * constrain(reste * 2.0f, 0.0f, E.type == 'R' ? M.rmax : rFig);
             fini = (fabsf(E.valeur) - (capCible - fDepart) * sg) < 2.0f && fabsf(rRef) < 3.0f;
           } else if (E.type == 'C') {   // arc : avance et tourne en meme temps
             float sg = (E.valeur >= 0 ? 1 : -1);
@@ -613,6 +630,7 @@ void tacheControle(void*) {
     r1 += (rVoulu - r1) * k; rRef += (r1 - rRef) * k;
     xCible += vRef * DT;
     capCible += rRef * DT;
+    if (capCible - cap > 90.0f) capCible = cap + 90.0f; else if (capCible - cap < -90.0f) capCible = cap - 90.0f;   // coince : il "oublie" au-dela de 90 deg
 
     // ---------- robot DESARME (mode EQUILIBRE) : test moteurs + armement ----------
     if (!actif) {
@@ -779,6 +797,11 @@ void tacheControle(void*) {
         ok[0] = ok[1] = bad[0] = bad[1] = 0;
       }
     }
+    // BLOQUE : un moteur pousse tres fort depuis 2 s mais aucune roue ne bouge et le robot ne bascule pas
+    // (contre un mur, tenu, roue coincee, moteur debranche) -> on coupe pour proteger moteurs et drivers
+    { static float tBloc = 0;
+      if (max(fabsf(pwmG), fabsf(pwmD)) >= 200 && fabsf(vG) < 0.02f && fabsf(vD) < 0.02f && fabsf(gyroP) < 30) tBloc += DT; else tBloc = 0;
+      if (tBloc > 2.0f) { tBloc = 0; etat = DESARME; verrou = true; moteursStop(); bipsADonner = 4; fIdx = -1; figureActive = -1; raisonCoupure = 9; continue; } }
     // les DEUX roues ne tournent pas alors que les moteurs poussent fort : batterie vide ou debranchee
     if (encGmort && encDmort) {
       etat = DESARME; verrou = true; moteursStop(); bipsADonner = 5; fIdx = -1; figureActive = -1; raisonCoupure = 8;
@@ -854,8 +877,8 @@ void charger() {
     prefs.putInt("sMG", 1); prefs.putInt("sMD", -1); prefs.putInt("sEG", 1); prefs.putInt("sED", 1); prefs.putInt("sL", 1);
     prefs.putInt("v5s", 1);
   }
-  if (prefs.getInt("v4", 0) != 4 || prefs.getInt("v9g", 0) != 1) {   // nouvelle version : on repart des nouvelles valeurs calculees
-    prefs.putInt("v9g", 1);
+  if (prefs.getInt("v4", 0) != 4 || prefs.getInt("v12g", 0) != 1) {   // nouvelle version : on repart des nouvelles valeurs calculees
+    prefs.putInt("v9g", 1); prefs.putInt("v12g", 1);   // v12 : les curseurs avaient ete mis au minimum (Kp 12 au lieu de 59) -> on revient aux bonnes valeurs
     Reglages d; R.kp = d.kp; R.kd = d.kd; R.kv = d.kv; R.kx = d.kx; R.mort = d.mort; R.ki = 0;
     R.fg = d.fg; R.tv = d.tv; R.ks = d.ks; R.kix = d.kix;
     prefs.putInt("v4", 4);
@@ -929,16 +952,17 @@ void routesWeb() {
   serveur.on("/cond", []() { int n = constrain((int)argF("n", 0), 0, 1); if (n != conduite) { demandeStop = true; conduite = n; } serveur.send(200, "text/plain", "ok"); });
   serveur.on("/s", []() { demandeStop = true; serveur.send(200, "text/plain", "ok"); });
   serveur.on("/log", []() {   // journal du dernier essai en CSV (a ouvrir dans un tableur ou a envoyer a Claude)
-    String out; out.reserve(64 * jN + 200);
-    out += "t_ms,angle_deg,gyro_dps,consigne_deg,commande,vitesse_mps,position_m,pwmG,pwmD,vG_mps,vD_mps,etat\n";
+    String out; out.reserve(90 * jN + 200);
+    out += "t_ms,angle_deg,gyro_dps,consigne_deg,commande,vitesse_mps,position_m,pwmG,pwmD,vG_mps,vD_mps,etat,kp,kd,mode,version\n";
+    char fin[60]; snprintf(fin, sizeof(fin), ",%.1f,%.2f,%d,%s\n", (float)R.kp, (float)R.kd, (int)modeActif, VERSION);
     static const char* ETATS[] = {"desarme", "armement", "ARME", "tombe"};
-    static const char* RAISONS[] = {"", "-chute", "-emballement", "-MPU perdu", "-STOP", "-toupie", "-encodeur corrige", "-sens moteurs corrige", "-roues sans force"};
+    static const char* RAISONS[] = {"", "-chute", "-emballement", "-MPU perdu", "-STOP", "-toupie", "-encodeur corrige", "-sens moteurs corrige", "-roues sans force", "-bloque"};
     int n = jN, d = jDebut;
     for (int i = 0; i < n; i++) {
       const Ligne& L = journal[(d + i) % NJ]; char b[140];
-      int et = constrain(L.e / 10, 0, 3), ra = constrain(L.e % 10, 0, 8);
-      snprintf(b, sizeof(b), "%u,%.2f,%.1f,%.2f,%d,%.3f,%.3f,%d,%d,%.3f,%.3f,%s%s\n", L.t, L.a / 100.0f, L.g / 10.0f, L.c / 100.0f, L.u, L.v / 1000.0f, L.x / 1000.0f, L.pg, L.pd, L.cg / 1000.0f, L.cd / 1000.0f, ETATS[et], ra ? RAISONS[ra] : "");
-      out += b;
+      int et = constrain(L.e / 10, 0, 3), ra = constrain(L.e % 10, 0, 9);
+      snprintf(b, sizeof(b), "%u,%.2f,%.1f,%.2f,%d,%.3f,%.3f,%d,%d,%.3f,%.3f,%s%s", L.t, L.a / 100.0f, L.g / 10.0f, L.c / 100.0f, L.u, L.v / 1000.0f, L.x / 1000.0f, L.pg, L.pd, L.cg / 1000.0f, L.cd / 1000.0f, ETATS[et], ra ? RAISONS[ra] : "");
+      out += b; out += fin;
     }
     serveur.sendHeader("Content-Disposition", "attachment; filename=journal-robot.csv");
     serveur.send(200, "text/csv", out);

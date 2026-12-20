@@ -96,10 +96,10 @@ a{color:#f2c218}
 {
 const $=i=>document.getElementById(i),q=u=>fetch(u).catch(()=>{});
 const MODES=["Normal","Douceur (verre)","Sport"];
-const FIGS=["Tour 360°","Aller-retour","Carré","Danse","Slalom","Cercle","Huit","Toupie","Salut","Zigzag","Patrouille","Démo"];
+const FIGS=["Tour 360°","Aller-retour","Carré","Danse","Slalom","Cercle","Huit","Toupie","Salut","Zigzag","Patrouille","Démo","Oui (hoche)","Non","Étoile","Valse","Moonwalk","Timide","Fleur","★ SPECTACLE ★"];
 const SENS=[["mg","Moteur G"],["md","Moteur D"],["eg","Encodeur G"],["ed","Encodeur D"],["lacet","Rotation"],["xm","Côtés moteurs G↔D"],["xe","Côtés encodeurs G↔D"]];
 const P=[["kp","Kp angle",0,200,1],["kd","Kd angle",0,8,0.05],["ki","Ki angle",0,200,1],["kv","Kv vitesse",0,45,0.5],["kx","Kx position",0,35,0.5],["kix","Mémoire position",0,20,0.5],["kc","Kc cap",0,10,0.1],["kcd","Kcd cap",0,3,0.05],["mortG","Démarrage roue gauche (PWM)",0,150,1],["mortD","Démarrage roue droite (PWM)",0,150,1],["mort","Zone morte en plus (les deux)",0,40,1],["fg","Filtre anti-vibration (Hz)",5,100,1],["tv","Fusion vitesse gyro/encodeurs (s)",0,1,0.01],["ks","Amortissement doux à faible puissance",0.2,1,0.05],["ta","Confiance accéléromètre (s)",0.3,4,0.1],["fv","Filtre vitesse anti-balancement (Hz)",0,10,0.5]];
-const CUT=["","Coupé : il est tombé (plus de 65°)","Coupé : emballement (roues en l'air ? un sens inversé ?)","Coupé : capteur MPU perdu","Arrêté avec STOP","Coupé : il tournait sur lui-même → un moteur est à l'envers : fais l'étape 3 (Mise en route)","Un encodeur comptait à l'envers : CORRIGÉ et enregistré tout seul. Relance-le.","Les moteurs poussaient dans le mauvais sens : CORRIGÉ et enregistré tout seul. Relance-le.","Coupé : AUCUNE roue ne tourne alors que les moteurs poussent → batterie vide ou débranchée ? Lance le Diagnostic (roues en l'air)."];
+const CUT=["","Coupé : il est tombé (plus de 65°)","Coupé : emballement (roues en l'air ? un sens inversé ?)","Coupé : capteur MPU perdu","Arrêté avec STOP","Coupé : il tournait sur lui-même → un moteur est à l'envers : fais l'étape 3 (Mise en route)","Un encodeur comptait à l'envers : CORRIGÉ et enregistré tout seul. Relance-le.","Les moteurs poussaient dans le mauvais sens : CORRIGÉ et enregistré tout seul. Relance-le.","Coupé : AUCUNE roue ne tourne alors que les moteurs poussent → batterie vide ou débranchée ? Lance le Diagnostic (roues en l'air).","Coupé : BLOQUÉ — il poussait fort sans que les roues bougent (mur ? tenu ? roue coincée ? fil du moteur ?)"];
 $("modes").innerHTML=MODES.map((m,i)=>`<button data-m="${i}">${m}</button>`).join("");
 $("figs").innerHTML=FIGS.map((m,i)=>`<button data-f="${i}">${m}</button>`).join("");
 $("sens").innerHTML=SENS.map(s=>`<button data-s="${s[0]}">${s[1]} <span id="s_${s[0]}"></span></button>`).join("");
@@ -117,7 +117,8 @@ function showCfg(c){CFG=c;
  SENS.forEach(s=>$("s_"+s[0]).textContent=s[0][0]=="x"?(c[s[0]]>0?"(normal)":"(échangés)"):(c[s[0]]>0?"(+)":"(inversé)"));
  $("sf").value=kp2f(c.kp);$("o_f").textContent=$("sf").value;$("sd").value=kd2d(c.kd);$("o_d").textContent=$("sd").value;
  $("ss").value=kv2s(c.kv);$("o_s").textContent=$("ss").value;
- $("ar").textContent="Auto-réglage : "+(c.ar?"ON":"OFF");$("ar").classList.toggle("on",!!c.ar);}
+ $("ar").textContent="Auto-réglage : "+(c.ar?"ON":"OFF");$("ar").classList.toggle("on",!!c.ar);
+ $("rm").textContent=(c.kp<c.dkp*0.6||c.kd<c.dkd*0.5)?"⚠ Force ou amortissement très bas : le robot sera mou et tombera en roulant. Conseil : « Réglages d'origine ».":"";}
 const J2=u=>fetch(u).then(r=>r.json()).then(showCfg).catch(()=>{});
 function cfg(){J2("/cfg");}
 cfg();

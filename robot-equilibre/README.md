@@ -7,7 +7,13 @@ GitHub compile automatiquement à chaque modification (onglet **Actions**).
 Les fichiers prêts à flasher sont dans la release **robot-equilibre** :
 `1-test-robot-equilibre-0x0.bin` et `2-robot-equilibre-0x0.bin`, à flasher à l'adresse **0x0**.
 
-## Version 11 (finale)
+## Version 12
+- Amortissement 0,9 au lieu de 1,54 : 3 fois moins de tremblement en simulation, même robustesse.
+- Réglages remis aux valeurs d'origine (les curseurs étaient au minimum : Kp 12 au lieu de 59).
+- 8 nouvelles figures : Oui, Non, Étoile, Valse, Moonwalk, Timide, Fleur, Spectacle.
+- Sécurité « bloqué » ; le cap ne s'accumule plus quand il est coincé ; journal avec Kp, Kd, mode, version.
+
+## Version 11
 - Fusion capteur : l'accéléromètre est ignoré quand le robot secoue (corrige le balancement ±4° moteurs à fond des journaux 11-12).
 - Vitesse filtrée (3 Hz) pour la boucle de position ; réserve de puissance (ralentit si moteurs presque à fond).
 - Priorité à l'équilibre quand il tourne ; mode Douceur qui peut freiner davantage s'il s'emballe.
