@@ -7,6 +7,14 @@ GitHub compile automatiquement à chaque modification (onglet **Actions**).
 Les fichiers prêts à flasher sont dans la release **robot-equilibre** :
 `1-test-robot-equilibre-0x0.bin` et `2-robot-equilibre-0x0.bin`, à flasher à l'adresse **0x0**.
 
+## Version 11 (finale)
+- Fusion capteur : l'accéléromètre est ignoré quand le robot secoue (corrige le balancement ±4° moteurs à fond des journaux 11-12).
+- Vitesse filtrée (3 Hz) pour la boucle de position ; réserve de puissance (ralentit si moteurs presque à fond).
+- Priorité à l'équilibre quand il tourne ; mode Douceur qui peut freiner davantage s'il s'emballe.
+- Un seul encodeur à l'envers : corrigé tout seul. Deux roues sans force : coupure (batterie ?).
+- Diagnostic automatique (roues en l'air) : roues, encodeurs, estimation batterie. Version affichée sur la page.
+- Simulation (60 robots tirés au hasard, 180 essais) : 6 échecs contre 45 en v10.
+
 ## Version 5 (LQR, 1000 Hz)
 - Sens des roues d Aboubacar par defaut (G +, D inverse), apprentissage lent du zero, securite toupie plus prudente.
 - Commande LQR calculée sur un modèle du robot, 1000 décisions par seconde.

@@ -77,7 +77,10 @@ a{color:#f2c218}
 <button id="zero" style="width:100%;margin-top:6px">Calibrer le zéro (robot tenu bien droit)</button>
 </details>
 
-<details><summary>Test des moteurs (roues en l'air, désarmé)</summary>
+<details><summary>Test des moteurs et diagnostic (roues en l'air)</summary>
+<div class="h"><b>Diagnostic automatique</b> : soulève le robot (roues en l'air, désarmé), appuie, attends 4 s. Il teste chaque roue, son encodeur et estime la batterie.</div>
+<button id="diag" style="width:100%">Diagnostic : roues, encodeurs, batterie</button>
+<div class="msg" id="dm"></div>
 <div class="h">Maintiens un bouton appuyé : la roue tourne tant que tu appuies.</div>
 <div class="g2"><button data-t="0,1">Gauche ▲ avant</button><button data-t="1,1">Droite ▲ avant</button>
 <button data-t="0,-1">Gauche ▼ arrière</button><button data-t="1,-1">Droite ▼ arrière</button></div>
@@ -86,6 +89,7 @@ a{color:#f2c218}
 
 <details><summary>Expert (LQR)</summary><div class="h">Valeurs calculées par LQR pour ton robot. Boucle de contrôle : <b id="lp">-</b> ms (doit rester près de 1).</div><div id="pid"></div></details>
 <div class="g"><button id="save">Enregistrer</button><button id="reload">Recharger</button><button onclick="location.href='/update'">Mise à jour Wi-Fi</button></div>
+<div class="h" style="text-align:center">Programme <b id="ver">?</b> · journal = 10 dernières secondes</div>
 <a href="/log" download="journal-robot.csv" style="display:block;text-align:center;margin-top:8px;padding:12px;border-radius:12px;background:#2b3a55;color:#fff;text-decoration:none;font-weight:600">Télécharger le journal du dernier essai (à envoyer à Claude)</a>
 </div></div>
 <script>
@@ -94,8 +98,8 @@ const $=i=>document.getElementById(i),q=u=>fetch(u).catch(()=>{});
 const MODES=["Normal","Douceur (verre)","Sport"];
 const FIGS=["Tour 360°","Aller-retour","Carré","Danse","Slalom","Cercle","Huit","Toupie","Salut","Zigzag","Patrouille","Démo"];
 const SENS=[["mg","Moteur G"],["md","Moteur D"],["eg","Encodeur G"],["ed","Encodeur D"],["lacet","Rotation"],["xm","Côtés moteurs G↔D"],["xe","Côtés encodeurs G↔D"]];
-const P=[["kp","Kp angle",0,200,1],["kd","Kd angle",0,8,0.05],["ki","Ki angle",0,200,1],["kv","Kv vitesse",0,45,0.5],["kx","Kx position",0,35,0.5],["kix","Mémoire position",0,20,0.5],["kc","Kc cap",0,10,0.1],["kcd","Kcd cap",0,3,0.05],["mortG","Démarrage roue gauche (PWM)",0,150,1],["mortD","Démarrage roue droite (PWM)",0,150,1],["mort","Zone morte en plus (les deux)",0,40,1],["fg","Filtre anti-vibration (Hz)",5,100,1],["tv","Fusion vitesse gyro/encodeurs (s)",0,1,0.01],["ks","Amortissement doux à faible puissance",0.2,1,0.05]];
-const CUT=["","Coupé : il est tombé (plus de 65°)","Coupé : emballement (roues en l'air ? un sens inversé ?)","Coupé : capteur MPU perdu","Arrêté avec STOP","Coupé : il tournait sur lui-même → un moteur est à l'envers : fais l'étape 3 (Mise en route)","Un encodeur comptait à l'envers : CORRIGÉ et enregistré tout seul. Relance-le.","Les moteurs poussaient dans le mauvais sens : CORRIGÉ et enregistré tout seul. Relance-le."];
+const P=[["kp","Kp angle",0,200,1],["kd","Kd angle",0,8,0.05],["ki","Ki angle",0,200,1],["kv","Kv vitesse",0,45,0.5],["kx","Kx position",0,35,0.5],["kix","Mémoire position",0,20,0.5],["kc","Kc cap",0,10,0.1],["kcd","Kcd cap",0,3,0.05],["mortG","Démarrage roue gauche (PWM)",0,150,1],["mortD","Démarrage roue droite (PWM)",0,150,1],["mort","Zone morte en plus (les deux)",0,40,1],["fg","Filtre anti-vibration (Hz)",5,100,1],["tv","Fusion vitesse gyro/encodeurs (s)",0,1,0.01],["ks","Amortissement doux à faible puissance",0.2,1,0.05],["ta","Confiance accéléromètre (s)",0.3,4,0.1],["fv","Filtre vitesse anti-balancement (Hz)",0,10,0.5]];
+const CUT=["","Coupé : il est tombé (plus de 65°)","Coupé : emballement (roues en l'air ? un sens inversé ?)","Coupé : capteur MPU perdu","Arrêté avec STOP","Coupé : il tournait sur lui-même → un moteur est à l'envers : fais l'étape 3 (Mise en route)","Un encodeur comptait à l'envers : CORRIGÉ et enregistré tout seul. Relance-le.","Les moteurs poussaient dans le mauvais sens : CORRIGÉ et enregistré tout seul. Relance-le.","Coupé : AUCUNE roue ne tourne alors que les moteurs poussent → batterie vide ou débranchée ? Lance le Diagnostic (roues en l'air)."];
 $("modes").innerHTML=MODES.map((m,i)=>`<button data-m="${i}">${m}</button>`).join("");
 $("figs").innerHTML=FIGS.map((m,i)=>`<button data-f="${i}">${m}</button>`).join("");
 $("sens").innerHTML=SENS.map(s=>`<button data-s="${s[0]}">${s[1]} <span id="s_${s[0]}"></span></button>`).join("");
@@ -129,6 +133,7 @@ $("arm").onclick=()=>{q("/arm");msg("OK : relève le robot droit, il démarre to
 $("save").onclick=()=>{q("/save");msg("Enregistré");};$("reload").onclick=cfg;
 $("zero").onclick=()=>{q("/zero");msg("Zéro calibré. Couche puis relève le robot (ou « Autoriser l'armement »).");};
 $("auto").onclick=()=>{if(T.d===1){msg("Passe d'abord en mode Équilibre, robot au sol");return;}q("/auto");};
+$("diag").onclick=()=>{if(T.e===2){msg("Arrête d'abord le robot (STOP) et soulève-le");return;}q("/diag");};
 $("c1").onclick=()=>q("/cal?e=1");$("c2").onclick=()=>q("/cal?e=2");
 $("c3").onclick=()=>{if(T.d===1){q("/cond?n=0");}if(!T.co){msg("Fais d'abord les étapes 1 et 2");return;}q("/auto");};
 P.forEach(p=>{const r=$("r_"+p[0]);r.addEventListener("input",()=>$("o_"+p[0]).textContent=r.value);r.addEventListener("change",()=>J2(`/p?${p[0]}=${r.value}`));});
@@ -152,16 +157,16 @@ const C=$("c"),X=C.getContext("2d"),H=[];
 function maj(t){T=t;
  $("a").textContent=t.a.toFixed(1);$("v").textContent=t.v.toFixed(2);$("p").textContent=Math.round(t.pg)+" / "+Math.round(t.pd);$("x").textContent=t.x.toFixed(2);
  $("cg").textContent=t.cg;$("cd").textContent=t.cd;$("cap").textContent=Math.round(t.c);
- $("am").textContent=t.am||"";$("rm").textContent=t.rm||"";$("cm").textContent=t.cm||"";$("lp").textContent=(t.lp/1000).toFixed(2);
+ $("am").textContent=t.am||"";$("dm").textContent=t.dp>=0?"Diagnostic en cours... "+(t.dm||""):(t.dm||"");$("ver").textContent=t.ver||"?";$("rm").textContent=t.rm||"";$("cm").textContent=t.cm||"";$("lp").textContent=(t.lp/1000).toFixed(2);
  if(t.au>=0)$("cm").textContent="Étape 3 : "+(t.am||"");else if(t.am&&t.co&&!t.cm)$("cm").textContent=t.am;
  let txt="",col="#555";
  if(t.d===1){txt="Mode ROUES : le joystick pilote les roues";col="#1f5fbf";}
  else if(!t.o){txt="MPU absent : vérifie SDA 21 / SCL 22";col="#d63a3a";}
  if(maj.co===undefined){maj.co=t.co;$("mer").open=!t.co;}
- if(t.em){const w=(t.em&1?"GAUCHE (GPIO 32/33) ":"")+(t.em&2?"DROIT (GPIO 25/26) ":"");$("msg").textContent="⚠ Encodeur "+w+"ne compte rien : vérifie ses fils (rouge 3V3, noir GND, signaux sur les bons GPIO). Le robot utilise l'autre encodeur en attendant.";}
+ if(t.em){const w=(t.em&1?"GAUCHE ":"")+(t.em&2?"DROITE ":"");$("msg").textContent="⚠ Roue "+w+": elle ne tourne pas ou son encodeur ne compte rien (batterie ? fils du driver ? encodeur ?). STOP puis « Diagnostic » roues en l'air.";}
  else if(!t.co){txt="Fais d'abord la MISE EN ROUTE (étapes 1 et 2)";col="#c99d00";}
  else if(t.au>=0){txt="Auto-calibrage en cours...";col="#c99d00";}
- else if(t.e===2){txt="Armé : en équilibre";col="#2f9e5b";}
+ else if(t.e===2){txt="Armé : en équilibre"+(t.rs>=60?" · ⚠ moteurs presque à fond (batterie faible ?)":"");col=t.rs>=60?"#c96a00":"#2f9e5b";}
  else if(t.e===1){txt="Prêt : amène-le doucement à la verticale, il démarre tout seul, lâche-le aussitôt";col="#c99d00";}
  else if(t.k){txt=(CUT[t.rc]||"Désarmé")+" · couche puis relève-le (ou « Autoriser »)";col=t.rc===4?"#555":"#d63a3a";}
  else txt="Relève le robot droit : il démarrera tout seul (angle "+t.a.toFixed(1)+"°)";
