@@ -43,6 +43,8 @@ const int PIN_BUZZ = 2;
 volatile int SENS_ANGLE = 1;   // l'angle doit etre POSITIF quand le robot penche en AVANT
 volatile int SENS_MOT_G = 1;   // PWM positif = roue gauche vers l'AVANT
 volatile int SENS_MOT_D = -1;  // PWM positif = roue droite vers l'AVANT (inverse sur le robot d'Aboubacar)
+volatile int ECH_MOT = 0;      // 1 = les sorties moteur GAUCHE/DROITE sont echangees (driver gauche branche sur le moteur droit)
+volatile int ECH_ENC = 0;      // 1 = les encodeurs GAUCHE/DROIT sont echanges
 volatile int SENS_ENC_G = 1;   // le compteur gauche doit MONTER quand la roue va en AVANT
 volatile int SENS_ENC_D = 1;   // le compteur droit doit MONTER quand la roue va en AVANT
 volatile int SENS_LACET = 1;   // tourner a GAUCHE doit donner une vitesse de rotation POSITIVE
@@ -199,7 +201,7 @@ void pwmEcrire(int idx, int val) {
 void moteur(int cote, float v) {          // cote 0 = gauche, 1 = droit ; v = -255..255
   v *= (cote == 0 ? SENS_MOT_G : SENS_MOT_D);
   int a = (int)constrain(fabsf(v), 0.0f, 255.0f);
-  int r = cote * 2;
+  int r = (cote ^ ECH_MOT) * 2;          // sortie physique (peut etre echangee)
   if (v >= 0) { pwmEcrire(r + 1, 0); pwmEcrire(r, a); }
   else        { pwmEcrire(r, 0);     pwmEcrire(r + 1, a); }
 }
@@ -343,7 +345,9 @@ void tacheControle(void*) {
       }
     }
     long cG, cD;
-    portENTER_CRITICAL(&muxEnc); cG = encG; cD = encD; portEXIT_CRITICAL(&muxEnc);
+    long rawG, rawD;
+    portENTER_CRITICAL(&muxEnc); rawG = encG; rawD = encD; portEXIT_CRITICAL(&muxEnc);
+    cG = ECH_ENC ? rawD : rawG; cD = ECH_ENC ? rawG : rawD;
     cG *= SENS_ENC_G; cD *= SENS_ENC_D;
     cptG = cG; cptD = cD;
     static float angH[NV] = {0};
@@ -394,41 +398,57 @@ void tacheControle(void*) {
       if (autoReglage) { R.kp *= 1.08f; R.kd *= 1.05f; borner(); strcpy(reglMsg, "Chute : je renforce le redressement."); }
     }
 
-    // ---------- auto-calibrage des sens (robot au sol, desarme, retenu par une ficelle) ----------
+    // ---------- auto-calibrage COMPLET (etape 3) : robot au sol, desarme, tenu droit du bout des doigts ----------
+    // trouve tout seul : quel driver va a quelle roue, le sens de chaque moteur, quel encodeur va a quelle roue,
+    // le sens de chaque encodeur. Physique utilisee (le capteur doit etre regle : etapes 1 et 2) :
+    //  - roue GAUCHE en avant -> le robot tourne a DROITE (rotation negative vue de dessus)
+    //  - les deux roues en avant -> le corps bascule vers l'ARRIERE (reaction des moteurs)
     if (autoPhase >= 0) {
-      static float tA = 0, yawAcc = 0, pitchAcc = 0, yawL = 0, yawR = 0;
-      static long e0G = 0, e0D = 0, dG = 0, dD = 0;
-      const float PA = 100;   // ~40 % de puissance, tres court
-      if (etat == ARME || direct) { autoPhase = -1; }
+      static float tA = 0, yaw = 0, pitch = 0, y0 = 0, y1 = 0;
+      static long g0 = 0, d0 = 0, rg[2] = {0, 0}, rd[2] = {0, 0};
+      const float PA = 110;
+      auto impulsion = [&](float vg, float vd, bool mesurePitch) -> bool {   // 0,3 s de poussee + 0,5 s d'attente
+        if (tA == 0) { yaw = 0; pitch = 0; g0 = rawG; d0 = rawD; }
+        tA += DT; yaw += gyroL * DT;
+        if (tA < 0.3f) { moteur(0, vg); moteur(1, vd); if (mesurePitch) pitch += gyroP * DT; }
+        else moteursStop();
+        if (tA > 0.8f) { tA = 0; return true; }
+        return false;
+      };
+      if (etat == ARME || direct) { autoPhase = -1; moteursStop(); }
       else switch (autoPhase) {
-        case 0: tA = 0; yawAcc = 0; e0G = cG; autoPhase = 1; strcpy(autoMsg, "Roue gauche..."); break;
-        case 1: moteur(0, PA); moteur(1, 0); yawAcc += gyroL * DT; tA += DT; if (tA > 0.35f) { moteursStop(); tA = 0; autoPhase = 2; } break;
-        case 2: yawAcc += gyroL * DT; tA += DT;
-                if (tA > 0.6f) { yawL = yawAcc; dG = cG - e0G; yawAcc = 0; tA = 0; e0D = cD; autoPhase = 3; strcpy(autoMsg, "Roue droite..."); } break;
-        case 3: moteur(1, PA); moteur(0, 0); yawAcc += gyroL * DT; tA += DT; if (tA > 0.35f) { moteursStop(); tA = 0; autoPhase = 4; } break;
-        case 4: yawAcc += gyroL * DT; tA += DT;
-                if (tA > 0.6f) {
-                  yawR = yawAcc; dD = cD - e0D;
-                  if (labs(dG) < 15 || labs(dD) < 15) { autoPhase = -1; strcpy(autoMsg, "ECHEC : un encodeur ne compte pas (fils bleu/blanc ?). Rien n'a ete change."); break; }
-                  if (fabsf(yawL) < 2 || fabsf(yawR) < 2) { autoPhase = -1; strcpy(autoMsg, "ECHEC : le robot n'a pas tourne. Les roues doivent toucher le sol. Rien n'a ete change."); break; }
-                  // les deux roues "en avant" doivent faire tourner le robot dans des sens opposes
-                  if ((yawL > 0) == (yawR > 0)) { SENS_MOT_D = -SENS_MOT_D; yawR = -yawR; dD = -dD; }
-                  if (dG < 0) SENS_ENC_G = -SENS_ENC_G;
-                  if (dD < 0) SENS_ENC_D = -SENS_ENC_D;
-                  if (yawR < 0) SENS_LACET = -SENS_LACET;     // roue droite en avant = tourne a gauche = rotation positive
-                  tA = 0; pitchAcc = 0; autoPhase = 5; strcpy(autoMsg, "Les deux roues...");
+        case 0: if (!capteurOK) { autoPhase = -1; strcpy(autoMsg, "Fais d'abord les etapes 1 et 2 (capteur)."); break; }
+                SENS_LACET = 1; tA = 0; autoPhase = 1; strcpy(autoMsg, "Moteur 1..."); break;
+        case 1: if (impulsion(PA, 0, false)) { y0 = yaw; rg[0] = rawG - g0; rd[0] = rawD - d0; autoPhase = 2; strcpy(autoMsg, "Moteur 2..."); } break;
+        case 2: if (impulsion(0, PA, false)) { y1 = yaw;  rg[1] = rawG - g0; rd[1] = rawD - d0;
+                  if (fabsf(y0) < 2 || fabsf(y1) < 2) { autoPhase = -1; strcpy(autoMsg, "ECHEC : le robot n'a pas tourne. Les deux roues doivent toucher le sol, et les moteurs etre alimentes. Rien n'a ete change."); break; }
+                  if ((y0 > 0) == (y1 > 0)) { SENS_MOT_D = -SENS_MOT_D; }   // les deux moteurs doivent pousser dans le meme sens
+                  autoPhase = 3; strcpy(autoMsg, "Les deux moteurs...");
                 } break;
-        case 5: moteur(0, PA); moteur(1, PA); pitchAcc += gyroP * DT; tA += DT; if (tA > 0.25f) { moteursStop(); tA = 0; autoPhase = 6; } break;
-        case 6: tA += DT;   // on ne mesure que pendant la poussee (le freinage fausserait la mesure)
-                if (tA > 0.25f) {
-                  // quand la base accelere vers l'avant, le corps bascule vers l'arriere : l'angle doit DIMINUER
-                  if (fabsf(pitchAcc) < 0.5f) strcpy(autoMsg, "Moteurs, encodeurs et rotation regles. Angle : pas assez de mouvement, verifie-le a la main. Puis Enregistrer.");
-                  else {
-                    // l'avant est defini par le capteur : si "les deux roues en avant" font basculer le robot en AVANT,
-                    // c'est que les moteurs tournent a l'envers -> on inverse moteurs, encodeurs et rotation
-                    if (pitchAcc > 0) { SENS_MOT_G = -SENS_MOT_G; SENS_MOT_D = -SENS_MOT_D; SENS_ENC_G = -SENS_ENC_G; SENS_ENC_D = -SENS_ENC_D; SENS_LACET = -SENS_LACET; }
-                    strcpy(autoMsg, "Etape 3 OK : sens des roues regles et enregistres. Etape 4 : Autoriser l'armement, puis releve-le.");
+        case 3: if (impulsion(PA, PA, true)) {
+                  if (fabsf(pitch) < 0.3f) { autoPhase = -1; strcpy(autoMsg, "ECHEC : pas assez de mouvement. Tiens-le plus legerement (bout des doigts). Rien n'a ete enregistre."); break; }
+                  if (pitch > 0) { SENS_MOT_G = -SENS_MOT_G; SENS_MOT_D = -SENS_MOT_D; }   // il a bascule en avant -> les roues reculaient
+                  autoPhase = 4; strcpy(autoMsg, "Roue gauche ?");
+                } break;
+        case 4: if (impulsion(PA, 0, false)) {   // "gauche en avant" doit faire tourner a DROITE
+                  if (fabsf(yaw) < 2) { autoPhase = -1; strcpy(autoMsg, "ECHEC : le robot n'a pas tourne. Recommence."); break; }
+                  if (yaw > 0) { ECH_MOT ^= 1; int t = SENS_MOT_G; SENS_MOT_G = SENS_MOT_D; SENS_MOT_D = t; autoPhase = 4; strcpy(autoMsg, "Moteurs echanges, je verifie..."); break; }
+                  rg[0] = rawG - g0; rd[0] = rawD - d0; autoPhase = 5; strcpy(autoMsg, "Roue droite ?");
+                } break;
+        case 5: if (impulsion(0, PA, false)) {
+                  if (yaw < 2) { autoPhase = -1; strcpy(autoMsg, "ECHEC : la roue droite ne fait pas tourner a gauche. Verifie les fils du moteur droit."); break; }
+                  rg[1] = rawG - g0; rd[1] = rawD - d0;
+                  // encodeurs : celui qui bouge le plus pendant la roue gauche est l'encodeur gauche
+                  long aG = labs(rg[0]) + labs(rd[1]), aD = labs(rd[0]) + labs(rg[1]);
+                  ECH_ENC = (aD > aG) ? 1 : 0;
+                  long dG = ECH_ENC ? rd[0] : rg[0], dD = ECH_ENC ? rg[1] : rd[1];
+                  if (labs(dG) < 15 || labs(dD) < 15) {
+                    snprintf(autoMsg, sizeof(autoMsg), "Moteurs regles. ECHEC encodeur %s : il ne compte pas (fils ? GPIO ? 3V3 ?).", labs(dG) < 15 ? (labs(dD) < 15 ? "G et D" : "GAUCHE") : "DROIT");
+                    aSauver = true; autoPhase = -1; break;
                   }
+                  SENS_ENC_G = dG > 0 ? 1 : -1; SENS_ENC_D = dD > 0 ? 1 : -1;
+                  snprintf(autoMsg, sizeof(autoMsg), "Etape 3 OK : tout est regle et enregistre (moteurs %s, encodeurs %s). Etape 4 : Autoriser l'armement.",
+                           ECH_MOT ? "echanges" : "normaux", ECH_ENC ? "echanges" : "normaux");
                   aSauver = true; autoPhase = -1;
                 } break;
       }
@@ -646,8 +666,8 @@ void envoyerCfg() {
   char b[600];
   Reglages d;
   snprintf(b, sizeof(b), "{\"dkp\":%.1f,\"dkd\":%.2f,\"dkv\":%.2f,\"dkx\":%.2f,\"fg\":%.0f,\"tv\":%.2f,\"ks\":%.2f,\"kix\":%.1f,\"kp\":%.1f,\"kd\":%.2f,\"ki\":%.1f,\"kv\":%.2f,\"kx\":%.2f,\"kc\":%.2f,\"kcd\":%.2f,\"mort\":%.0f,"
-           "\"angle\":%d,\"mg\":%d,\"md\":%d,\"eg\":%d,\"ed\":%d,\"lacet\":%d,\"ar\":%d}",
-           d.kp, d.kd, d.kv, d.kx, R.fg, R.tv, R.ks, R.kix, R.kp, R.kd, R.ki, R.kv, R.kx, R.kc, R.kcd, R.mort, (int)SENS_ANGLE, (int)SENS_MOT_G, (int)SENS_MOT_D, (int)SENS_ENC_G, (int)SENS_ENC_D, (int)SENS_LACET, (int)autoReglage);
+           "\"angle\":%d,\"mg\":%d,\"md\":%d,\"eg\":%d,\"ed\":%d,\"lacet\":%d,\"ar\":%d,\"xm\":%d,\"xe\":%d}",
+           d.kp, d.kd, d.kv, d.kx, R.fg, R.tv, R.ks, R.kix, R.kp, R.kd, R.ki, R.kv, R.kx, R.kc, R.kcd, R.mort, (int)SENS_ANGLE, (int)SENS_MOT_G, (int)SENS_MOT_D, (int)SENS_ENC_G, (int)SENS_ENC_D, (int)SENS_LACET, (int)autoReglage, ECH_MOT ? -1 : 1, ECH_ENC ? -1 : 1);
   envoyerJSON(b);
 }
 
@@ -656,6 +676,7 @@ void sauver() {
   prefs.putFloat("kx", R.kx); prefs.putFloat("kc", R.kc); prefs.putFloat("kcd", R.kcd); prefs.putFloat("zero", R.zero); prefs.putFloat("zc", zeroCalib);
   prefs.putFloat("mort", R.mort); prefs.putFloat("fg", R.fg); prefs.putFloat("tv", R.tv); prefs.putFloat("ks", R.ks); prefs.putFloat("kix", R.kix); prefs.putInt("mode", modeActif);
   prefs.putInt("sA", SENS_ANGLE); prefs.putInt("sMG", SENS_MOT_G); prefs.putInt("sMD", SENS_MOT_D);
+  prefs.putInt("xM", ECH_MOT); prefs.putInt("xE", ECH_ENC);
   prefs.putInt("sEG", SENS_ENC_G); prefs.putInt("sED", SENS_ENC_D); prefs.putInt("sL", SENS_LACET);
   prefs.putBytes("up", UP, sizeof(UP)); prefs.putBytes("av", AV, sizeof(AV)); prefs.putInt("v3", 3); prefs.putInt("v4", 4); prefs.putInt("cal", capteurOK ? 1 : 0);
 }
@@ -665,8 +686,16 @@ void charger() {
   R.kcd = prefs.getFloat("kcd", R.kcd); R.zero = prefs.getFloat("zero", R.zero); zeroCalib = prefs.getFloat("zc", R.zero); R.mort = prefs.getFloat("mort", R.mort); R.fg = prefs.getFloat("fg", R.fg); R.tv = prefs.getFloat("tv", R.tv); R.ks = prefs.getFloat("ks", R.ks); R.kix = prefs.getFloat("kix", R.kix);
   modeActif = constrain(prefs.getInt("mode", 0), 0, 2);
   SENS_ANGLE = prefs.getInt("sA", 1) < 0 ? -1 : 1; SENS_MOT_G = prefs.getInt("sMG", 1) < 0 ? -1 : 1;
+  ECH_MOT = prefs.getInt("xM", 0) ? 1 : 0; ECH_ENC = prefs.getInt("xE", 0) ? 1 : 0;
   SENS_MOT_D = prefs.getInt("sMD", -1) < 0 ? -1 : 1; SENS_ENC_G = prefs.getInt("sEG", 1) < 0 ? -1 : 1;
   SENS_ENC_D = prefs.getInt("sED", 1) < 0 ? -1 : 1; SENS_LACET = prefs.getInt("sL", 1) < 0 ? -1 : 1;
+  if (prefs.getInt("v8s", 0) != 1) {   // version 8, sur le robot d'Aboubacar seulement (deja en version 5+) :
+    if (prefs.getInt("v5s", 0) == 1) {   // "gauche +" faisait reculer le moteur DROIT, "droit +" avancer le GAUCHE
+      ECH_MOT = 1; SENS_MOT_G = -1; SENS_MOT_D = -1;
+      prefs.putInt("xM", 1); prefs.putInt("sMG", -1); prefs.putInt("sMD", -1);
+    }
+    prefs.putInt("v8s", 1); prefs.putInt("v5s", 1);
+  }
   if (prefs.getInt("v5s", 0) != 1) {   // version 5 : les sens trouves par Aboubacar (G +, D inverse, encodeurs +, rotation +)
     SENS_MOT_G = 1; SENS_MOT_D = -1; SENS_ENC_G = 1; SENS_ENC_D = 1; SENS_LACET = 1;
     prefs.putInt("sMG", 1); prefs.putInt("sMD", -1); prefs.putInt("sEG", 1); prefs.putInt("sED", 1); prefs.putInt("sL", 1);
@@ -704,6 +733,7 @@ void routesWeb() {
       if (n == "angle") SENS_ANGLE = -SENS_ANGLE; else if (n == "mg") SENS_MOT_G = -SENS_MOT_G;
       else if (n == "md") SENS_MOT_D = -SENS_MOT_D; else if (n == "eg") SENS_ENC_G = -SENS_ENC_G;
       else if (n == "ed") SENS_ENC_D = -SENS_ENC_D; else if (n == "lacet") SENS_LACET = -SENS_LACET;
+      else if (n == "xm") ECH_MOT ^= 1; else if (n == "xe") ECH_ENC ^= 1;
     }
     envoyerCfg();
   });

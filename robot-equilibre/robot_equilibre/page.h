@@ -68,7 +68,7 @@ a{color:#f2c218}
 </details>
 
 <details><summary>Sens et calibrage</summary>
-<div class="h">Auto-calibrage : robot AU SOL, désarmé, tenu droit du bout des doigts. Il bouge chaque roue un instant et règle tout seul les sens. (Fais d'abord les étapes 1 et 2 du capteur.)</div>
+<div class="h">Auto-calibrage : robot AU SOL, désarmé, tenu droit du bout des doigts. Il bouge chaque roue un instant et trouve tout seul : quel moteur est à gauche, le sens de chaque moteur et de chaque encodeur. (Fais d'abord les étapes 1 et 2 du capteur.)</div>
 <button id="auto" style="width:100%">Auto-calibrage des sens</button>
 <div class="msg" id="am"></div>
 <div class="h">Ou à la main (robot désarmé) :</div>
@@ -93,7 +93,7 @@ a{color:#f2c218}
 const $=i=>document.getElementById(i),q=u=>fetch(u).catch(()=>{});
 const MODES=["Normal","Douceur (verre)","Sport"];
 const FIGS=["Tour 360°","Aller-retour","Carré","Danse","Slalom","Cercle","Huit","Toupie","Salut","Zigzag","Patrouille","Démo"];
-const SENS=[["mg","Moteur G"],["md","Moteur D"],["eg","Encodeur G"],["ed","Encodeur D"],["lacet","Rotation"]];
+const SENS=[["mg","Moteur G"],["md","Moteur D"],["eg","Encodeur G"],["ed","Encodeur D"],["lacet","Rotation"],["xm","Côtés moteurs G↔D"],["xe","Côtés encodeurs G↔D"]];
 const P=[["kp","Kp angle",0,200,1],["kd","Kd angle",0,8,0.05],["ki","Ki angle",0,200,1],["kv","Kv vitesse",0,45,0.5],["kx","Kx position",0,35,0.5],["kix","Mémoire position",0,20,0.5],["kc","Kc cap",0,10,0.1],["kcd","Kcd cap",0,3,0.05],["mort","Zone morte (démarrage moteur)",0,40,1],["fg","Filtre anti-vibration (Hz)",5,100,1],["tv","Fusion vitesse gyro/encodeurs (s)",0,1,0.01],["ks","Amortissement doux à faible puissance",0.2,1,0.05]];
 const CUT=["","Coupé : il est tombé (plus de 65°)","Coupé : emballement (roues en l'air ? un sens inversé ?)","Coupé : capteur MPU perdu","Arrêté avec STOP","Coupé : il tournait sur lui-même → un moteur est à l'envers : fais l'étape 3 (Mise en route)","Un encodeur comptait à l'envers : CORRIGÉ et enregistré tout seul. Relance-le.","Les moteurs poussaient dans le mauvais sens : CORRIGÉ et enregistré tout seul. Relance-le."];
 $("modes").innerHTML=MODES.map((m,i)=>`<button data-m="${i}">${m}</button>`).join("");
@@ -110,7 +110,7 @@ const d2kd=d=>+(CFG.dkd*d/5).toFixed(2),kd2d=k=>r2(k/CFG.dkd*5);
 const s2kv=s=>+(CFG.dkv*s/5).toFixed(2),s2kx=s=>+(CFG.dkx*s/5).toFixed(2),kv2s=k=>r2(k/CFG.dkv*5);
 function showCfg(c){CFG=c;
  P.forEach(p=>{$("r_"+p[0]).value=c[p[0]];$("o_"+p[0]).textContent=c[p[0]];});
- SENS.forEach(s=>$("s_"+s[0]).textContent=c[s[0]]>0?"(+)":"(inversé)");
+ SENS.forEach(s=>$("s_"+s[0]).textContent=s[0][0]=="x"?(c[s[0]]>0?"(normal)":"(échangés)"):(c[s[0]]>0?"(+)":"(inversé)"));
  $("sf").value=kp2f(c.kp);$("o_f").textContent=$("sf").value;$("sd").value=kd2d(c.kd);$("o_d").textContent=$("sd").value;
  $("ss").value=kv2s(c.kv);$("o_s").textContent=$("ss").value;
  $("ar").textContent="Auto-réglage : "+(c.ar?"ON":"OFF");$("ar").classList.toggle("on",!!c.ar);}
