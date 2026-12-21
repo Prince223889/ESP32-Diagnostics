@@ -7,6 +7,12 @@ GitHub compile automatiquement à chaque modification (onglet **Actions**).
 Les fichiers prêts à flasher sont dans la release **robot-equilibre** :
 `1-test-robot-equilibre-0x0.bin` et `2-robot-equilibre-0x0.bin`, à flasher à l'adresse **0x0**.
 
+## Version 13
+- Anti-vibration automatique : la compensation de zone morte se réduit si les moteurs changent de sens trop souvent (simulation : 27-36 inversions/s → 5-7).
+- Cap plus calme (erreur < 2,5° ignorée sans rotation demandée, gyro filtré).
+- Page : affiche ce que le robot reçoit du joystick. Journal : joystick, compensation, mortG/mortD, temps sans débordement.
+- Curseurs limités, réglages remis à neuf, mode Douceur plus vif (0,22 m/s).
+
 ## Version 12
 - Amortissement 0,9 au lieu de 1,54 : 3 fois moins de tremblement en simulation, même robustesse.
 - Réglages remis aux valeurs d'origine (les curseurs étaient au minimum : Kp 12 au lieu de 59).

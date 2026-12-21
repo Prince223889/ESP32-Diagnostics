@@ -37,6 +37,7 @@ a{color:#f2c218}
 <div class="g2"><button data-c="0">Équilibre (au sol)</button><button data-c="1">Roues (sur support)</button></div>
 <div class="msg" id="msg"></div>
 <div id="joy"><div id="bal"></div></div>
+<div class="h" id="jrx" style="text-align:center">Le robot reçoit : —</div>
 </div>
 <div style="display:flex;flex-direction:column;gap:8px">
 <details id="mer" open><summary>Mise en route (à faire une fois)</summary>
@@ -61,8 +62,8 @@ a{color:#f2c218}
 <button data-y="2">Ça tombe mollement</button><button data-y="3">Ça part en roulant</button>
 <button data-y="4">Trop brutal pour revenir</button><button id="ar">Auto-réglage : OFF</button></div>
 <div class="msg" id="rm"></div>
-<label>Force de redressement : <b id="o_f"></b><input type="range" id="sf" min="1" max="10" step="0.5"></label>
-<label>Anti-tremblement (amortissement) : <b id="o_d"></b><input type="range" id="sd" min="1" max="10" step="0.5"></label>
+<label>Force de redressement : <b id="o_f"></b><input type="range" id="sf" min="3.5" max="8" step="0.5"></label>
+<label>Anti-tremblement (amortissement) : <b id="o_d"></b><input type="range" id="sd" min="2.5" max="8" step="0.5"></label>
 <label>Rester sur place : <b id="o_s"></b><input type="range" id="ss" min="0" max="10" step="0.5"></label>
 <div class="g2" style="margin-top:6px"><button data-pre="1">Réglages prudents</button><button data-pre="0">Réglages d'origine</button></div>
 </details>
@@ -157,7 +158,7 @@ document.querySelectorAll("[data-t]").forEach(b=>{const[c,s]=b.dataset.t.split("
 const C=$("c"),X=C.getContext("2d"),H=[];
 function maj(t){T=t;
  $("a").textContent=t.a.toFixed(1);$("v").textContent=t.v.toFixed(2);$("p").textContent=Math.round(t.pg)+" / "+Math.round(t.pd);$("x").textContent=t.x.toFixed(2);
- $("cg").textContent=t.cg;$("cd").textContent=t.cd;$("cap").textContent=Math.round(t.c);
+ $("cg").textContent=t.cg;if(t.jv!==undefined)$("jrx").textContent="Le robot reçoit : avance "+Math.round(t.jv*100)+" % · tourne "+Math.round(t.jr*100)+" % · anti-vibration "+(100-t.km)+" %";$("cd").textContent=t.cd;$("cap").textContent=Math.round(t.c);
  $("am").textContent=t.am||"";$("dm").textContent=t.dp>=0?"Diagnostic en cours... "+(t.dm||""):(t.dm||"");$("ver").textContent=t.ver||"?";$("rm").textContent=t.rm||"";$("cm").textContent=t.cm||"";$("lp").textContent=(t.lp/1000).toFixed(2);
  if(t.au>=0)$("cm").textContent="Étape 3 : "+(t.am||"");else if(t.am&&t.co&&!t.cm)$("cm").textContent=t.am;
  let txt="",col="#555";

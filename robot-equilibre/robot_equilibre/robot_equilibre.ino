@@ -1,5 +1,5 @@
 /*
-  ROBOT AUTO-EQUILIBRE — VERSION v12
+  ROBOT AUTO-EQUILIBRE — VERSION v13
   ESP32 DevKit · 2 x BTS7960 · MPU-6050/6500 · 2 encodeurs REV · moteurs REV HD Hex (5:1 + 3:1) · batterie 2S
 
   EQUILIBRE
@@ -16,6 +16,11 @@
   v12 : amortissement 0,9 (3 fois moins de tremblement), reglages remis a neuf (ils etaient au minimum),
         20 figures (Oui, Non, Etoile, Valse, Moonwalk, Timide, Fleur, Spectacle...), securite "bloque",
         le cap ne s'accumule plus quand il est coince, journal avec Kp/Kd/mode/version
+
+  v13 : ANTI-VIBRATION automatique (compensation de zone morte qui se reduit si les moteurs vibrent),
+        rampe plus douce, cap plus calme (petite erreur ignoree, gyro filtre), mode Douceur plus vif,
+        la page montre ce que le robot recoit du joystick, journal avec joystick et anti-vibration,
+        curseurs limites (plus de reglages 5 fois trop faibles), reglages remis a neuf
 
   SECURITES ET DIAGNOSTICS
   - Coupure au-dela de 65 deg, emballement, MPU perdu, toupie, page qui ne repond plus
@@ -118,7 +123,9 @@ struct Reglages {
   float kix = KIX_DEF;    // memoire de la position (deg par m.s)
   float ta = TA_DEF;      // temps de confiance de l'accelerometre (s)
   float qa = QA_DEF;      // au-dela de cette acceleration angulaire (deg/s2), l'accelerometre est ignore
-  float fv = FV_DEF;      // filtre de la vitesse pour la boucle de position (Hz) (0 = pas de filtre)
+  float fv = FV_DEF;
+  float rampe = 25.0f;    // v13 : largeur de la rampe de compensation de zone morte (PWM)
+  float bandeCap = 2.5f;  // v13 : erreur de cap ignoree (deg) quand on ne demande pas de tourner      // filtre de la vitesse pour la boucle de position (Hz) (0 = pas de filtre)
 } R;
 
 // ======================= MODES =======================
@@ -133,7 +140,7 @@ struct Mode { const char* nom; float vmax, tau, rmax, inclMax, pwmMax; };
 // vmax m/s, tau = douceur des accelerations (s), rmax deg/s, inclinaison max (deg), PWM max
 Mode MODES[3] = {
   {"Normal",  0.45f, 0.35f, 150.0f, 7.0f, 255.0f},
-  {"Douceur", 0.15f, 1.10f,  35.0f, 2.5f, 255.0f},   // verre d'eau
+  {"Douceur", 0.22f, 0.90f,  35.0f, 2.5f, 255.0f},   // verre d'eau
   {"Sport",   0.60f, 0.35f, 200.0f, 7.5f, 255.0f},
 };
 volatile int modeActif = 0;
@@ -163,7 +170,8 @@ volatile int conduite = 0;               // 0 = EQUILIBRE, 1 = ROUES (sur suppor
 volatile int raisonCoupure = 0;          // 0 rien, 1 chute > 65 deg, 2 emballement, 3 MPU perdu, 4 STOP, 5 toupie, 6 encodeur inverse (corrige), 7 sens des moteurs inverse (corrige), 8 aucune roue ne tourne (batterie ?)
 volatile bool encGmort = false, encDmort = false;   // encodeur qui ne compte rien alors que son moteur tourne fort
 // ---------- JOURNAL du dernier essai (100 mesures par seconde, 10 s) : a telecharger depuis la page ----------
-struct Ligne { uint16_t t; int16_t a, g, c, u, v, x, pg, pd; int16_t cg, cd; uint8_t e; };
+struct Ligne { uint32_t t; int16_t a, g, c, u, v, x, pg, pd; int16_t cg, cd; int16_t vr, rr; uint8_t km; uint8_t e; };
+volatile float jVR = 0, jRR = 0, jKM = 1;   // v13 : consigne du joystick (vitesse, rotation) et anti-vibration, pour le journal
 const int NJ = 1000;
 Ligne journal[NJ]; volatile int jN = 0, jDebut = 0;
 float jAC = 0, jU = 0, jVG = 0, jVD = 0;   // derniere consigne d'angle et commande (pour le journal)
@@ -172,7 +180,7 @@ volatile int autoPhase = -1;             // auto-calibrage des sens (-1 = inacti
 volatile int diagPhase = -1;             // diagnostic des roues (-1 = inactif, 0 = roue gauche, 1 = roue droite)
 char diagMsg[260] = "";
 volatile float reserveAff = 0;           // pour la page : moteurs presque a fond (0..1)
-const char* VERSION = "v12";
+const char* VERSION = "v13";
 const float DIAG_PWM = 160.0f;           // puissance du diagnostic (63 %)
 const float DIAG_VNOM = DIAG_VNOM_DEF;   // vitesse attendue d'une roue en l'air a 160 PWM, batterie chargee (m/s)
 char autoMsg[200] = "";
@@ -320,7 +328,8 @@ void tacheControle(void*) {
   float vG = 0, vD = 0;
   float integ = 0, xCible = 0, capCible = 0;
   float v1 = 0, vRef = 0, r1 = 0, rRef = 0;   // filtres de douceur
-  float reserve = 0;                          // 0 = assez de puissance, 1 = moteurs presque a fond
+  float reserve = 0;
+  float kMort = 1.0f;                         // v13 : facteur anti-vibration de la compensation de zone morte (0,3..1)                          // 0 = assez de puissance, 1 = moteurs presque a fond
   float tStable = 0, satT = 0, tDepuisArme = 0;
   int fIdx = -1, fEtape = 0; float fDepart = 0, fTemps = 0; bool fInit = false;   // figure en cours
 
@@ -629,6 +638,7 @@ void tacheControle(void*) {
     v1 += (vVoulu - v1) * k; vRef += (v1 - vRef) * k;
     r1 += (rVoulu - r1) * k; rRef += (r1 - rRef) * k;
     xCible += vRef * DT;
+    jVR = vRef; jRR = rRef; jKM = kMort;
     capCible += rRef * DT;
     if (capCible - cap > 90.0f) capCible = cap + 90.0f; else if (capCible - cap < -90.0f) capCible = cap - 90.0f;   // coince : il "oublie" au-dela de 90 deg
 
@@ -719,7 +729,11 @@ void tacheControle(void*) {
       }
     }
     uPrec = u; jU = u;
-    float uT = R.kc * (capCible - cap) + R.kcd * (rRef - gyroL);
+    // v13 : cap plus calme — petite erreur de cap ignoree (si on ne demande pas de tourner) et gyro filtre
+    static float gLf = 0; gLf += (gyroL - gLf) * 0.09f;              // ~15 Hz
+    float eCap = capCible - cap;
+    if (fabsf(rRef) < 2.0f && fIdx < 0) eCap = (eCap > R.bandeCap) ? eCap - R.bandeCap : ((eCap < -R.bandeCap) ? eCap + R.bandeCap : 0.0f);
+    float uT = R.kc * eCap + R.kcd * (rRef - gLf);
     float lim = M.pwmMax * (0.55f + 0.45f * doux);   // au moins 55 % : sinon les roues (zone morte ~100 PWM) ne bougent pas au demarrage
     // PRIORITE A L'EQUILIBRE : la rotation n'utilise que la puissance qui reste (sinon il tombe en tournant vite)
     float margeT = constrain(lim - fabsf(u) - 0.5f * (R.mortG + R.mortD), 25.0f, 80.0f);
@@ -727,8 +741,15 @@ void tacheControle(void*) {
     float g2 = u - uT, d2 = u + uT;   // tourner a gauche : roue droite plus vite
     // zone morte de CHAQUE roue compensee en douceur : sans ca, la roue ne bouge pas tant que la commande
     // n'a pas depasse ~70-100 PWM -> le robot "attend" puis part d'un coup (balancement + vibration)
-    g2 += (R.mortG + R.mort) * constrain(g2 / 8.0f, -1.0f, 1.0f);
-    d2 += (R.mortD + R.mort) * constrain(d2 / 8.0f, -1.0f, 1.0f);
+    // v13 : rampe plus douce (25 PWM au lieu de 8) + ANTI-VIBRATION automatique : si les moteurs changent
+    // de sens trop souvent (vibration rapide), la compensation est reduite toute seule, puis remonte doucement
+    { static float tV = 0; static int nInv = 0; static float sPrec = 0;
+      float sg = (u > 3) ? 1 : ((u < -3) ? -1 : sPrec);
+      if (sg != sPrec) { nInv++; sPrec = sg; }
+      tV += DT;
+      if (tV >= 1.0f) { if (nInv > 12) kMort = max(0.3f, kMort * 0.85f); else if (nInv < 5) kMort = min(1.0f, kMort * 1.03f); tV = 0; nInv = 0; } }
+    g2 += kMort * (R.mortG + R.mort) * constrain(g2 / R.rampe, -1.0f, 1.0f);
+    d2 += kMort * (R.mortD + R.mort) * constrain(d2 / R.rampe, -1.0f, 1.0f);
     g2 = constrain(g2, -lim, lim); d2 = constrain(d2, -lim, lim);
 
     // ---------- AUTO-REGLAGE : le robot observe son comportement toutes les 2 s et corrige ses reglages ----------
@@ -819,9 +840,9 @@ void journaliser(float angleCibleJ, float uJ) {   // appele 100 fois par seconde
   static uint32_t t0 = 0;
   if (jN == 0) t0 = millis();
   Ligne& L = journal[(jDebut + jN) % NJ];
-  L.t = (uint16_t)(millis() - t0); L.a = (int16_t)((angle - R.zero) * 100); L.g = (int16_t)(gyroP * 10); L.c = (int16_t)(angleCibleJ * 100);
+  L.t = (uint32_t)(millis() - t0); L.a = (int16_t)((angle - R.zero) * 100); L.g = (int16_t)(gyroP * 10); L.c = (int16_t)(angleCibleJ * 100);
   L.u = (int16_t)uJ; L.v = (int16_t)(vitesse * 1000); L.x = (int16_t)(position * 1000); L.pg = (int16_t)pwmG; L.pd = (int16_t)pwmD;
-  L.cg = (int16_t)(jVG * 1000); L.cd = (int16_t)(jVD * 1000); L.e = (uint8_t)(etat * 10 + raisonCoupure);
+  L.cg = (int16_t)(jVG * 1000); L.cd = (int16_t)(jVD * 1000); L.e = (uint8_t)(etat * 10 + raisonCoupure); L.vr = (int16_t)(jVR * 1000); L.rr = (int16_t)jRR; L.km = (uint8_t)(jKM * 100);
   if (jN < NJ) jN++; else jDebut = (jDebut + 1) % NJ;
 }
 
@@ -832,9 +853,9 @@ void envoyerJSON(const String& s) { serveur.send(200, "application/json", s); }
 float argF(const char* n, float def) { return serveur.hasArg(n) ? serveur.arg(n).toFloat() : def; }
 void envoyerTelemetrie() {
   char b[1500];
-  snprintf(b, sizeof(b), "{\"a\":%.2f,\"v\":%.3f,\"x\":%.3f,\"pg\":%.0f,\"pd\":%.0f,\"e\":%d,\"m\":%d,\"f\":%d,\"k\":%d,\"o\":%d,\"cg\":%ld,\"cd\":%ld,\"c\":%.1f,\"d\":%d,\"w\":%.1f,\"rc\":%d,\"au\":%d,\"am\":\"%s\",\"ar\":%d,\"rm\":\"%s\",\"cp\":%d,\"cm\":\"%s\",\"lp\":%u,\"co\":%d,\"em\":%d,\"dp\":%d,\"dm\":\"%s\",\"rs\":%d,\"ver\":\"%s\"}",
+  snprintf(b, sizeof(b), "{\"a\":%.2f,\"v\":%.3f,\"x\":%.3f,\"pg\":%.0f,\"pd\":%.0f,\"e\":%d,\"m\":%d,\"f\":%d,\"k\":%d,\"o\":%d,\"cg\":%ld,\"cd\":%ld,\"c\":%.1f,\"d\":%d,\"w\":%.1f,\"rc\":%d,\"au\":%d,\"am\":\"%s\",\"ar\":%d,\"rm\":\"%s\",\"cp\":%d,\"cm\":\"%s\",\"lp\":%u,\"co\":%d,\"em\":%d,\"dp\":%d,\"dm\":\"%s\",\"rs\":%d,\"ver\":\"%s\",\"jv\":%.2f,\"jr\":%.2f,\"km\":%d}",
            (float)(angle - R.zero), (float)vitesse, (float)position, (float)pwmG, (float)pwmD, (int)etat, (int)modeActif,
-           (int)figureActive, (int)verrou, (int)(mpuOK && erreursMPU == 0), (long)cptG, (long)cptD, (float)cap, (int)conduite, (float)armRestant, (int)raisonCoupure, (int)autoPhase, autoMsg, (int)autoReglage, reglMsg, (int)calPhase, calMsg, (unsigned)lpMax, (int)capteurOK, (int)encGmort + 2 * (int)encDmort, (int)diagPhase, diagMsg, (int)(reserveAff * 100), VERSION);
+           (int)figureActive, (int)verrou, (int)(mpuOK && erreursMPU == 0), (long)cptG, (long)cptD, (float)cap, (int)conduite, (float)armRestant, (int)raisonCoupure, (int)autoPhase, autoMsg, (int)autoReglage, reglMsg, (int)calPhase, calMsg, (unsigned)lpMax, (int)capteurOK, (int)encGmort + 2 * (int)encDmort, (int)diagPhase, diagMsg, (int)(reserveAff * 100), VERSION, (float)joyV, (float)joyR, (int)(jKM * 100));
   envoyerJSON(b);
 }
 void envoyerCfg() {
@@ -877,8 +898,8 @@ void charger() {
     prefs.putInt("sMG", 1); prefs.putInt("sMD", -1); prefs.putInt("sEG", 1); prefs.putInt("sED", 1); prefs.putInt("sL", 1);
     prefs.putInt("v5s", 1);
   }
-  if (prefs.getInt("v4", 0) != 4 || prefs.getInt("v12g", 0) != 1) {   // nouvelle version : on repart des nouvelles valeurs calculees
-    prefs.putInt("v9g", 1); prefs.putInt("v12g", 1);   // v12 : les curseurs avaient ete mis au minimum (Kp 12 au lieu de 59) -> on revient aux bonnes valeurs
+  if (prefs.getInt("v4", 0) != 4 || prefs.getInt("v13g", 0) != 1) {   // nouvelle version : on repart des nouvelles valeurs calculees
+    prefs.putInt("v9g", 1); prefs.putInt("v12g", 1); prefs.putInt("v13g", 1);   // v12 : les curseurs avaient ete mis au minimum (Kp 12 au lieu de 59) -> on revient aux bonnes valeurs
     Reglages d; R.kp = d.kp; R.kd = d.kd; R.kv = d.kv; R.kx = d.kx; R.mort = d.mort; R.ki = 0;
     R.fg = d.fg; R.tv = d.tv; R.ks = d.ks; R.kix = d.kix;
     prefs.putInt("v4", 4);
@@ -952,17 +973,18 @@ void routesWeb() {
   serveur.on("/cond", []() { int n = constrain((int)argF("n", 0), 0, 1); if (n != conduite) { demandeStop = true; conduite = n; } serveur.send(200, "text/plain", "ok"); });
   serveur.on("/s", []() { demandeStop = true; serveur.send(200, "text/plain", "ok"); });
   serveur.on("/log", []() {   // journal du dernier essai en CSV (a ouvrir dans un tableur ou a envoyer a Claude)
-    String out; out.reserve(90 * jN + 200);
-    out += "t_ms,angle_deg,gyro_dps,consigne_deg,commande,vitesse_mps,position_m,pwmG,pwmD,vG_mps,vD_mps,etat,kp,kd,mode,version\n";
-    char fin[60]; snprintf(fin, sizeof(fin), ",%.1f,%.2f,%d,%s\n", (float)R.kp, (float)R.kd, (int)modeActif, VERSION);
+    String out; out.reserve(120 * jN + 300);
+    out += "t_ms,angle_deg,gyro_dps,consigne_deg,commande,vitesse_mps,position_m,pwmG,pwmD,vG_mps,vD_mps,etat,kp,kd,mode,version,vref_mps,rref_dps,comp_zone_morte_pct,mortG,mortD\n";
+    char fin[60]; snprintf(fin, sizeof(fin), ",%.1f,%.2f,%d,%s", (float)R.kp, (float)R.kd, (int)modeActif, VERSION);
     static const char* ETATS[] = {"desarme", "armement", "ARME", "tombe"};
     static const char* RAISONS[] = {"", "-chute", "-emballement", "-MPU perdu", "-STOP", "-toupie", "-encodeur corrige", "-sens moteurs corrige", "-roues sans force", "-bloque"};
     int n = jN, d = jDebut;
     for (int i = 0; i < n; i++) {
       const Ligne& L = journal[(d + i) % NJ]; char b[140];
       int et = constrain(L.e / 10, 0, 3), ra = constrain(L.e % 10, 0, 9);
-      snprintf(b, sizeof(b), "%u,%.2f,%.1f,%.2f,%d,%.3f,%.3f,%d,%d,%.3f,%.3f,%s%s", L.t, L.a / 100.0f, L.g / 10.0f, L.c / 100.0f, L.u, L.v / 1000.0f, L.x / 1000.0f, L.pg, L.pd, L.cg / 1000.0f, L.cd / 1000.0f, ETATS[et], ra ? RAISONS[ra] : "");
+      snprintf(b, sizeof(b), "%lu,%.2f,%.1f,%.2f,%d,%.3f,%.3f,%d,%d,%.3f,%.3f,%s%s", (unsigned long)L.t, L.a / 100.0f, L.g / 10.0f, L.c / 100.0f, L.u, L.v / 1000.0f, L.x / 1000.0f, L.pg, L.pd, L.cg / 1000.0f, L.cd / 1000.0f, ETATS[et], ra ? RAISONS[ra] : "");
       out += b; out += fin;
+      snprintf(b, sizeof(b), ",%.3f,%d,%d,%.0f,%.0f\n", L.vr / 1000.0f, L.rr, L.km, (float)R.mortG, (float)R.mortD); out += b;
     }
     serveur.sendHeader("Content-Disposition", "attachment; filename=journal-robot.csv");
     serveur.send(200, "text/csv", out);
@@ -974,7 +996,7 @@ void routesWeb() {
     R.kx = argF("kx", R.kx); R.kc = argF("kc", R.kc); R.kcd = argF("kcd", R.kcd); R.mort = argF("mort", R.mort);
     R.mortG = constrain(argF("mortG", R.mortG), 0.0f, 150.0f); R.mortD = constrain(argF("mortD", R.mortD), 0.0f, 150.0f);
     R.fg = constrain(argF("fg", R.fg), 5.0f, 100.0f);
-    R.tv = constrain(argF("tv", R.tv), 0.0f, 1.0f); R.ta = constrain(argF("ta", R.ta), 0.1f, 5.0f); R.qa = constrain(argF("qa", R.qa), 200.0f, 100000.0f); R.fv = constrain(argF("fv", R.fv), 0.0f, 20.0f); R.ks = constrain(argF("ks", R.ks), 0.2f, 1.0f); R.kix = constrain(argF("kix", R.kix), 0.0f, 20.0f);
+    R.tv = constrain(argF("tv", R.tv), 0.0f, 1.0f); R.ta = constrain(argF("ta", R.ta), 0.1f, 5.0f); R.qa = constrain(argF("qa", R.qa), 200.0f, 100000.0f); R.fv = constrain(argF("fv", R.fv), 0.0f, 20.0f); R.rampe = constrain(argF("rampe", R.rampe), 4.0f, 80.0f); R.bandeCap = constrain(argF("bandeCap", R.bandeCap), 0.0f, 15.0f); R.ks = constrain(argF("ks", R.ks), 0.2f, 1.0f); R.kix = constrain(argF("kix", R.kix), 0.0f, 20.0f);
     serveur.send(200, "text/plain", "ok");
   });
   serveur.on("/cfg", []() { envoyerCfg(); });
